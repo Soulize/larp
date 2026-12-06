@@ -28,6 +28,8 @@ function Get-VerifiedArchive {
 }
 
 Copy-Item -LiteralPath 'target/release/larp.exe' -Destination "$update/bin"
+# Both packages must use the replacement shaders produced by this build.
+Copy-Item -LiteralPath 'target/shader-replace' -Destination "$update/bin" -Recurse
 Copy-Item -LiteralPath 'docs/environment-variables.md' -Destination "$update/environment-variables.md"
 $build = @"
 oh-my-larp v$version (Windows NVIDIA)
@@ -38,7 +40,8 @@ Set-Content -LiteralPath "$update/BUILD.txt" -Value $build -Encoding utf8
 Set-Content -LiteralPath "$update/INSTALL-UPDATE.txt" -Encoding utf8 -Value @"
 Close Larp and extract into an existing compatible oh-my-larp installation.
 Replace the files when prompted. Existing settings, launcher, SDL3, Streamline,
-MFG Unlocker, game-dir.txt, cache, data, shaders and runtime SDKs are retained.
+MFG Unlocker, game-dir.txt, cache, data and runtime SDKs are retained.
+The compiled replacement shaders in bin/shader-replace are updated.
 Use the FULL package for first installation or to refresh the runtime dependencies
 and launcher (including upgrading from releases without Streamline or MFG).
 "@
@@ -116,6 +119,11 @@ if ($IncludeFull) {
     }
 
     Copy-Item -LiteralPath "$update/bin/larp.exe" -Destination "$full/bin" -Force
+    $fullShaders = Join-Path $full 'bin/shader-replace'
+    if (Test-Path -LiteralPath $fullShaders) {
+        Remove-Item -LiteralPath $fullShaders -Recurse -Force
+    }
+    Copy-Item -LiteralPath "$update/bin/shader-replace" -Destination "$full/bin" -Recurse
     Copy-Item -LiteralPath '.github/scripts/launch.ps1' -Destination "$full/bin/launch.ps1" -Force
     if (Test-Path -LiteralPath "$full/docs" -PathType Container) {
         Copy-Item -LiteralPath 'docs/environment-variables.md' -Destination "$full/docs/environment-variables.md" -Force
