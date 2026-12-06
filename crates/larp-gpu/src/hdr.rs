@@ -25,9 +25,14 @@ static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("LARP_HDR").is_some_and(|v| v == "1")
-            || std::env::var_os("DARNER_HDR").is_some_and(|v| v == "1")
+        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
     })
+}
+
+/// Whether HDR was requested, ignoring surrounding whitespace.
+fn asked_on(value: &str) -> bool {
+    value.trim() == "1"
 }
 
 /// Whether the swap chain is currently presenting HDR10 (PQ / BT.2020) or scRGB.
@@ -300,6 +305,16 @@ pub(crate) fn show_color_space(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+            assert!(asked_on(v));
+        }
+        for v in ["", "0", " 0 ", "10", "on"] {
+            assert!(!asked_on(v));
+        }
+    }
 
     #[test]
     fn failures_back_off_without_changing_the_applied_color_space() {

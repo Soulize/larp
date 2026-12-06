@@ -346,7 +346,7 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let preload = std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0");
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
         !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
 }
@@ -1259,7 +1259,7 @@ fn progress() {
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
-                    if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
+                    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
                 }
@@ -1762,9 +1762,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 fn preload_done(made: u64) {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
-    let limit = Duration::from_secs(
-        std::env::var("LARP_PRELOAD_FLUSH_S").ok().and_then(|s| s.parse().ok()).unwrap_or(PRELOAD_FLUSH_S),
-    );
+    let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
     let began = Instant::now();
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));
@@ -1775,6 +1773,20 @@ fn preload_done(made: u64) {
 }
 
 const PRELOAD_FLUSH_S: u64 = 120;
+
+/// Whether `LARP_PRELOAD`'s value asks for a preload run, which leaves
+/// before any input: only `1` (or `on`, `true`, `yes`), case and
+/// surrounding whitespace ignored. Anything else, empty and `0 ` (cmd
+/// keeps the space in `set LARP_PRELOAD=0 && ...`) among them, is a
+/// normal run.
+fn preload_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_PRELOAD_FLUSH_S`'s value in seconds, [`PRELOAD_FLUSH_S`] when unset or not a number.
+fn flush_limit_s(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).unwrap_or(PRELOAD_FLUSH_S)
+}
 
 /// Whether a preload run leaves: the blob writer has none queued (and had
 /// a moment to be handed the last), or `limit` has passed. With a fixed
@@ -1814,6 +1826,26 @@ mod tests {
             assert!(pipeline.warmed.load(Ordering::Relaxed));
             assert_eq!(pipeline.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
         }
+    }
+
+    #[test]
+    fn preload_runs_only_when_asked_for() {
+        assert!(!preload_asked(None));
+        // `set LARP_PRELOAD=0 && larp ...` in cmd keeps the space before `&&`.
+        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no"] {
+            assert!(!preload_asked(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "True", "yes"] {
+            assert!(preload_asked(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn flush_limit_reads_a_padded_number() {
+        assert_eq!(flush_limit_s(None), PRELOAD_FLUSH_S);
+        assert_eq!(flush_limit_s(Some("30")), 30);
+        assert_eq!(flush_limit_s(Some("30 ")), 30);
+        assert_eq!(flush_limit_s(Some("soon")), PRELOAD_FLUSH_S);
     }
 
     #[test]
@@ -2030,4 +2062,5 @@ mod tests {
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
     }
+
 }
