@@ -213,8 +213,8 @@ impl ColorSpaceState {
     /// The last successful color space, or DXGI's default for a newly
     /// created swap chain. Failed requests must not suppress presentation.
     pub(crate) fn effective(&self, format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
-        if self.applied != DXGI_COLOR_SPACE_CUSTOM {
-            self.applied
+        if self.applied() != DXGI_COLOR_SPACE_CUSTOM {
+            self.applied()
         } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         } else {
