@@ -12917,6 +12917,8 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The immutable ALLOW_TEARING creation flag, also required by ResizeBuffers.
+static SWAPCHAIN_ALLOW_TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The last successfully created/resized swap chain's dimensions, published
 /// together for the window thread. A monitor can change independently of
 /// these dimensions, so the oversized condition is always derived afresh.
@@ -12955,6 +12957,12 @@ fn swap_chain_exceeds_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
     width > mw || height > mh
 }
 
+fn update_tearing_for_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
+    let oversized = swap_chain_exceeds_monitor(hwnd, width, height);
+    TEARING.store(SWAPCHAIN_ALLOW_TEARING.load(Ordering::Relaxed) && !oversized, Ordering::Relaxed);
+    oversized
+}
+
 fn borderless_composed(hwnd: HWND) -> bool {
     let size = SWAP_CHAIN_SIZE.load(Ordering::Acquire);
     let width = (size >> 32) as u32;
@@ -12964,8 +12972,9 @@ fn borderless_composed(hwnd: HWND) -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
     };
+    let oversized = update_tearing_for_monitor(hwnd, width, height);
     !env_on("LARP_BORDERLESS_EXACT")
-        && (swap_chain_exceeds_monitor(hwnd, width, height)
+        && (oversized
             || env_on("LARP_NO_TEARING")
             || env_on("LARP_BORDERLESS_COMPOSED"))
 }
@@ -12973,7 +12982,7 @@ fn borderless_composed(hwnd: HWND) -> bool {
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    if SWAPCHAIN_ALLOW_TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -13643,7 +13652,7 @@ impl Host {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
                     remember_swap_chain_size(width, height);
-                    let oversized = swap_chain_exceeds_monitor(p.hwnd, width, height);
+                    let oversized = update_tearing_for_monitor(p.hwnd, width, height);
                     // Refresh borderless geometry on the window thread, never
                     // synchronously under the render thread's presenter lock.
                     // SAFETY: post to the window associated with this swap chain.
@@ -13656,6 +13665,7 @@ impl Host {
                         height,
                         format = format.0,
                         oversized,
+                        tearing = TEARING.load(Ordering::Relaxed),
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -13690,9 +13700,14 @@ impl Host {
         // The frame's colour without the interface (`crate::hudless`), consumed
         // once per present and shared with the active frame generation path.
         let hudless = crate::hudless::presented(&shown.texture);
-        // Streamline's frame generation (`crate::slfg`): the swap chain is
-        // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
+        let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, [own.0, own.1]);
+        // The proxy may stay installed after the selected generator changes.
+        // Only DLSS generation uses it; turn it off before another backend presents.
+        let proxy = crate::slfg::live();
+        let streamline = proxy && crate::dlssfg::asks_dlss() && crate::dlss::on();
+        if proxy && !streamline {
+            crate::slfg::deactivate();
+        }
         if !streamline
             && crate::dlssfg::present(
                 self,
@@ -13707,6 +13722,7 @@ impl Host {
                 color_space,
                 read_now || !copy_compatible,
                 hudless.clone(),
+                &bars,
             )
         {
             p.meter.frame(p.hwnd);
@@ -13817,7 +13833,7 @@ impl Host {
             // placement, exposure and encoding as the composed back buffer.
             let sl_hudless = if streamline && (!over.is_empty() || hudless.is_some()) {
                 let separate = hudless.as_ref().filter(|_| over.is_empty())
-                    .map(|bare| (bare, D3D12_RESOURCE_STATE_COPY_DEST));
+                    .map(|capture| (&capture.texture, D3D12_RESOURCE_STATE_COPY_DEST));
                 let (bare, source_state) = separate.unwrap_or((texture, D3D12_RESOURCE_STATE_COMMON));
                 let (to_read, from_read) = if separate.is_none() {
                     crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE)
@@ -13837,6 +13853,8 @@ impl Host {
                 crate::barriers::record_textures(list, &from_read);
                 if separate.is_some() {
                     list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, source_state)]);
+                    // Hold the capture's slot lease on this list until its read finishes.
+                    copy.hold(Box::new(hudless.as_ref().unwrap().clone()));
                 }
                 made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
             } else {
@@ -13928,7 +13946,9 @@ impl Host {
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = swap_chain_exceeds_monitor(hwnd, width, height);
-            TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
+            let allow_tearing = !no_tearing && !oversized && asked.is_ok() && tearing.as_bool();
+            SWAPCHAIN_ALLOW_TEARING.store(allow_tearing, Ordering::Relaxed);
+            TEARING.store(allow_tearing, Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -14966,6 +14986,8 @@ fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // Re-evaluate runtime tearing even when leaving borderless mode.
+    let composed = borderless_composed(hwnd);
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
@@ -15001,7 +15023,7 @@ fn switch_borderless(hwnd: HWND) {
         // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
-        let avoid_direct_flip = borderless_composed(hwnd);
+        let avoid_direct_flip = composed;
         let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
@@ -15040,10 +15062,10 @@ fn refresh_borderless(hwnd: HWND) {
         .as_ref()
         .filter(|w| w.hwnd == hwnd.0 as usize)
         .map(|w| w.topmost);
+    let composed = borderless_composed(hwnd);
     let Some(previous) = previous else {
         return;
     };
-    let composed = borderless_composed(hwnd);
     if previous == composed {
         return;
     }

@@ -825,7 +825,11 @@ pub(crate) fn before_present(
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = crate::dlssfg::asked_count();
+    let wanted = if crate::dlssfg::asks_dlss() && crate::dlss::on() {
+        crate::dlssfg::asked_count()
+    } else {
+        0
+    };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
@@ -835,11 +839,13 @@ pub(crate) fn before_present(
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
+        crate::dlssfg::clear_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        crate::dlssfg::clear_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     };
@@ -916,15 +922,20 @@ pub(crate) fn before_present(
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    switch(functions, state, tagged, wanted, size);
+    if tagged && state.on {
+        state.previous_sizes = sizes;
+        if let Some(f) = inputs.as_ref() {
+            f.accept();
+        }
+    } else {
+        crate::dlssfg::clear_streamline_history();
+    }
     if let Some(f) = inputs {
         state.kept.push(Box::new((f.keep, hudless, ui_color)));
         while state.kept.len() > 4 {
             state.kept.remove(0);
         }
-    }
-    switch(functions, state, tagged, wanted, size);
-    if tagged && state.on {
-        state.previous_sizes = sizes;
     }
 }
 
@@ -1059,19 +1070,28 @@ pub(crate) fn after_present() {
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
 pub(crate) fn resizing() {
-    if !live() {
-        return;
+    if live() {
+        crate::dlssfg::clear_streamline_inputs();
+        deactivate();
     }
+}
+
+/// Disable the proxy's interpolation during a generator handoff without
+/// consuming the current inputs needed by the newly selected backend.
+pub(crate) fn deactivate() {
+    crate::dlssfg::clear_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
-        let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-        // SAFETY: filled options.
-        unsafe { set_options(&viewport, &options) };
-        s.on = false;
-        s.generated = 0;
+    if let Some(s) = state.as_mut() {
         s.previous_sizes = None;
+        if s.on {
+            let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
+            let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+            // SAFETY: filled options.
+            unsafe { set_options(&viewport, &options) };
+            s.on = false;
+            s.generated = 0;
+        }
         FG_PER.store(1, Relaxed);
     }
 }
@@ -1084,7 +1104,7 @@ pub fn shown_per_frame() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
-    if !backend_streamline() {
+    if !backend_streamline() || !crate::dlssfg::asks_dlss() {
         return None;
     }
     if let Some(why) = WHY_NOT.get() {
