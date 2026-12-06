@@ -12854,7 +12854,58 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static OVERSIZED_SWAPCHAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last successfully created/resized swap chain's dimensions, published
+/// together for the window thread. A monitor can change independently of
+/// these dimensions, so the oversized condition is always derived afresh.
+static SWAP_CHAIN_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn remember_swap_chain_size(width: u32, height: u32) {
+    SWAP_CHAIN_SIZE.store((u64::from(width) << 32) | u64::from(height), Ordering::Release);
+}
+
+fn swap_chain_exceeds_monitor(hwnd: HWND, width: u32, height: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // Compare the swap chain's pixels to physical monitor pixels, even if
+    // the calling thread sees DPI-virtualized window coordinates.
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: the shown window belongs to this process; the previous thread
+    // DPI context is restored immediately after the monitor query.
+    let known = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        known
+    };
+    if !known {
+        return false;
+    }
+    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
+    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
+    width > mw || height > mh
+}
+
+fn borderless_composed(hwnd: HWND) -> bool {
+    let size = SWAP_CHAIN_SIZE.load(Ordering::Acquire);
+    let width = (size >> 32) as u32;
+    let height = size as u32;
+    let env_on = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    };
+    !env_on("LARP_BORDERLESS_EXACT")
+        && (swap_chain_exceeds_monitor(hwnd, width, height)
+            || env_on("LARP_NO_TEARING")
+            || env_on("LARP_BORDERLESS_COMPOSED"))
+}
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
@@ -13507,11 +13558,20 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    remember_swap_chain_size(width, height);
+                    let oversized = swap_chain_exceeds_monitor(p.hwnd, width, height);
+                    // Refresh borderless geometry on the window thread, never
+                    // synchronously under the render thread's presenter lock.
+                    // SAFETY: post to the window associated with this swap chain.
+                    unsafe {
+                        let _ = PostMessageW(Some(p.hwnd), WM_APP_REFRESH_BORDERLESS, WPARAM(0), LPARAM(0));
+                    }
                     crate::hdr::reset(&mut p.color_space);
                     tracing::info!(
                         width,
                         height,
                         format = format.0,
+                        oversized,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -13783,32 +13843,7 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            let oversized = swap_chain_exceeds_monitor(hwnd, width, height);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -13856,6 +13891,7 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
+            remember_swap_chain_size(width, height);
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
@@ -14734,6 +14770,8 @@ extern "system" fn window_proc(
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+/// Refresh the composed-flip workaround after a successful buffer resize.
+const WM_APP_REFRESH_BORDERLESS: u32 = 0x8000 + 0x4E;
 
 /// Makes the shown window borderless over its monitor (`on`) or puts it
 /// back as it was, as Alt+Enter does, on the window's own thread. False if
@@ -14757,6 +14795,10 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_REFRESH_BORDERLESS && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        refresh_borderless(HWND(hwnd));
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -14869,14 +14911,7 @@ fn switch_borderless(hwnd: HWND) {
         // dimensions (or opted in via LARP_NO_TEARING=1 / LARP_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LARP_BORDERLESS_EXACT=1.
-        let env_on = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-        };
-        let exact = env_on("LARP_BORDERLESS_EXACT");
-        let avoid_direct_flip =
-            !exact && (OVERSIZED_SWAPCHAIN.load(Ordering::Relaxed) || env_on("LARP_NO_TEARING") || env_on("LARP_BORDERLESS_COMPOSED"));
+        let avoid_direct_flip = borderless_composed(hwnd);
         let borderless_h = if avoid_direct_flip { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
         // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
         // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
@@ -14897,9 +14932,57 @@ fn switch_borderless(hwnd: HWND) {
             left = m.left,
             top = m.top,
             width = m.right - m.left,
-            height = m.bottom - m.top,
+            height = borderless_h,
+            composed = avoid_direct_flip,
             "Alt+Enter: the window covers its monitor, without a frame"
         );
+    }
+}
+
+/// Update an already-borderless window if a resize changes whether it
+/// requires the one-pixel workaround. Preserve its original window placement
+/// and never acquire the presenter lock on the window thread.
+fn refresh_borderless(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let previous = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|w| w.hwnd == hwnd.0 as usize)
+        .map(|w| w.topmost);
+    let Some(previous) = previous else {
+        return;
+    };
+    let composed = borderless_composed(hwnd);
+    if previous == composed {
+        return;
+    }
+    // SAFETY: the window's own message thread. No window-state lock is held
+    // across Win32 calls, which may dispatch messages to this window.
+    unsafe {
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return;
+        }
+        let m = monitor.rcMonitor;
+        let height = if composed { (m.bottom - m.top).saturating_sub(1) } else { m.bottom - m.top };
+        let after = if composed && GetForegroundWindow() == hwnd { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        if SetWindowPos(
+            hwnd,
+            Some(after),
+            m.left,
+            m.top,
+            m.right - m.left,
+            height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+        ).is_ok() {
+            if let Some(w) = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                .filter(|w| w.hwnd == hwnd.0 as usize)
+            {
+                w.topmost = composed;
+            }
+            tracing::info!(width = m.right - m.left, height, composed, "borderless: updated after swap chain resize");
+        }
     }
 }
 
