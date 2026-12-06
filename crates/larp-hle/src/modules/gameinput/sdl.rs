@@ -58,8 +58,9 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. Touchpad click also maps to `VIEW` for PlayStation pads;
+/// guide, paddles and misc stay unmapped.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +75,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // touchpad click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;
@@ -132,6 +134,10 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_vendor: c"SDL_GetGamepadVendor" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_product: c"SDL_GetGamepadProduct" => unsafe extern "C" fn(Gamepad) -> u16,
+    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_gamepad_serial: c"SDL_GetGamepadSerial" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -318,6 +324,9 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    sony: Option<super::playstation::Sony>,
+    path: String,
+    serial: String,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -415,10 +424,11 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         thread.stop();
         return;
     }
-    loop {
+    while !super::playstation::shutting_down() {
         std::thread::sleep(TICK);
         thread.tick();
     }
+    thread.stop();
 }
 
 impl Thread<'_> {
@@ -471,12 +481,23 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            // SAFETY: an open gamepad; strings are copied while it is open.
+            let (sony, path, serial) = unsafe {
+                (super::playstation::Sony::of((self.api.get_gamepad_vendor)(gamepad), (self.api.get_gamepad_product)(gamepad)),
+                 text((self.api.get_gamepad_path)(gamepad)), text((self.api.get_gamepad_serial)(gamepad)))
+            };
+            if sony.is_some() {
+                super::playstation::ensure_running();
+            }
+            tracing::info!(slot, ?sony, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                sony,
+                path,
+                serial,
                 raw,
                 rumble: None,
             });
@@ -521,6 +542,8 @@ impl Thread<'_> {
     /// for an empty slot is dropped, as XInput's fails); 0, 0 stops.
     fn rumble(&mut self) {
         let asked = std::mem::take(&mut *lock(&self.shared.rumble));
+        let ds5_count = self.pads.iter().flatten().filter(|p| p.sony == Some(super::playstation::Sony::DualSense)).count();
+        let ds4_count = self.pads.iter().flatten().filter(|p| p.sony == Some(super::playstation::Sony::DualShock4)).count();
         for (slot, pad) in self.pads.iter_mut().enumerate() {
             let Some(pad) = pad else {
                 continue;
@@ -533,6 +556,19 @@ impl Thread<'_> {
                 continue;
             };
             let stop = speeds == (0, 0);
+            if let Some(kind) = pad.sony
+                && super::playstation::mode() != super::playstation::Mode::Off
+            {
+                let single = match kind {
+                    super::playstation::Sony::DualSense => ds5_count == 1,
+                    super::playstation::Sony::DualShock4 => ds4_count == 1,
+                };
+                // Sony output is owned by native HID. Do not write a competing
+                // SDL rumble report while the HID scanner is opening the pad.
+                let routed = super::playstation::rumble_sdl(kind, &pad.path, &pad.serial, single, low, high);
+                pad.rumble = if routed && stop { None } else { Some((speeds, Instant::now())) };
+                continue;
+            }
             // SAFETY: an open gamepad.
             let sent = unsafe {
                 (self.api.rumble_gamepad)(
@@ -557,6 +593,11 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            // Native Sony outputs are released by the HID shutdown path.
+            // Stop SDL-owned rumble on the SDL thread before closing the pad.
+            if pad.sony.is_none() || super::playstation::mode() == super::playstation::Mode::Off {
+                unsafe { (self.api.rumble_gamepad)(pad.gamepad, 0, 0, 0) };
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
