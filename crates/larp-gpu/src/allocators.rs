@@ -263,15 +263,16 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): untouched host lists skipped without
-/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
-/// clear, texture state, barrier, or bottom-of-pipe write).
+/// Since the last report (diagnostics): host lists sent that hold no work
+/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
+/// texture state or bottom-of-pipe write; barriers on no texture and state
+/// alone do not count).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// An untouched host list with no work was skipped without submission (diagnostics).
+/// A host list with no work by that measure was sent (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn skipped_untouched() {
+pub(crate) fn sent_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -282,7 +283,7 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists skipped as untouched (no work or barriers) {:.1}",
+        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]
