@@ -25,8 +25,10 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod haptics;
 mod taps;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -67,9 +69,54 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+/// dynamic lightbar, and USB PadHaptics audio hooks, and registers a console
+/// control handler so Ctrl+C / console close releases active triggers cleanly.
 pub fn install_dualsense_triggers() {
-    playstation::install_hook();
+    #[cfg(windows)]
+    {
+        playstation::install_hook();
+        haptics::install();
+        playstation::ensure_running();
+        install_console_ctrl_handler();
+    }
+}
+
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        haptics::stop();
+        playstation::stop_rumble();
+        host::stop_xinput_rumble();
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
 }
 
 /// The documented errors.
@@ -504,9 +551,11 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency.
+            // Low and high frequency, plus trigger motors when DualSense
+            // adaptive triggers are not explicitly disabled (allows late-connected
+            // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::enabled() { 0xF } else { 0x3 }
+                if playstation::hooks_enabled() { 0xF } else { 0x3 }
             } else {
                 0
             },
@@ -1586,7 +1635,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
+        ps_assigned: [Option<u64>; PADS],
+        resolved: [Option<PadState>; PADS],
     }
 
     impl Source for Host {
@@ -1605,41 +1655,42 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
-                } else {
-                    super::playstation::pads()
-                };
-            }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
-                let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
-                    ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                let mut xinput = [None; PADS];
+                for s in 0..PADS {
+                    if !CONNECTED[s].load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let mut state = XINPUT_STATE::default();
+                    let asked = Instant::now();
+                    let failed = unsafe { XInputGetState(s as u32, &mut state) } != 0;
+                    stats::get_state(asked.elapsed(), !failed);
+                    if !failed {
+                        let down = u32::from(state.Gamepad.wButtons)
+                            | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                            | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                        let pad = convert(&state.Gamepad);
+                        self.packets.read(s, state.dwPacketNumber, down, &pad);
+                        xinput[s] = Some(pad);
+                    } else {
+                        CONNECTED[s].store(false, Ordering::Relaxed);
+                        self.packets.gone(s);
+                    }
                 }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
+                self.resolved = super::playstation::slots(
+                    super::playstation::mode(), xinput, &mut self.ps_assigned, super::playstation::pads,
+                );
+                for s in 0..PADS {
+                    if let Some(id) = self.ps_assigned[s] {
+                        ps_slot(s, id);
+                        if let Some(pad) = self.resolved[s] {
+                            ACTIVITY.observe(s, &pad, now());
+                        }
+                    } else {
+                        ps_slot(s, u64::MAX);
+                    }
+                }
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            self.resolved[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1648,6 +1699,9 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
+                if super::playstation::shutting_down() {
+                    return;
+                }
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
@@ -1662,6 +1716,21 @@ mod host {
                 unsafe { XInputSetState(slot as u32, &speeds) };
                 stats::set_state(asked.elapsed());
             })
+        }
+    }
+
+    /// Stops motors on any connected XInput pad on exit (idempotent; no-op when
+    /// no XInput slot was marked connected).
+    pub(super) fn stop_xinput_rumble() {
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in CONNECTED.iter().enumerate() {
+            if connected.swap(false, Ordering::AcqRel) {
+                // SAFETY: plain struct; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
         }
     }
 

@@ -30,8 +30,13 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VEHICLE_AUTO_CENTER` | `1`/`on`, `auto`, `0`/`off` | `1` (on) | `0` keeps the vehicle camera where you left it (no auto-center); `auto` holds it free for 1.5 s after mouse motion, then auto-centers smoothly (build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
-| `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `0` (`1` in `launch.ps1`) | `1` enables DualSense adaptive triggers over USB & Bluetooth (and forwards the title's trigger effects and trigger rumble); `2` is a fixed strong-feedback test on both triggers, `3` the title's PlayStation preset demo. |
-| `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB` hex, or `red`, `amber`/`orange`, `magenta`/`pink`, `white` | unset (no override) | Custom DualSense LED lightbar color (e.g. `FF0080`). Unset — like any unrecognised value, including `off` — sends no lightbar override at all (it does not command the LED off); the pad keeps its own colour. |
+| `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto | Native PS5 adaptive triggers, dynamic light bar, R2 vehicle throttle notch and PS5 rumble curve (build 1.0.2.1); auto activates on PlayStation pad connection, including after launch. `0` disables these hooks, `2` tests strong feedback, `3` runs the PS5 preset demo. |
+| `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style; `wall` selects rigid feedback (`0x21`). |
+| `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic | Fixed color override or `off`; unset follows the title's light bar. |
+| `LARP_DS_HAPTICS` | `0`/`off`, `1`/`on` | auto | Streams the title's `PadHaptics` to channels 3–4 of a single wired DualSense via WASAPI; legacy vibration is disabled while playback is active, and restored on fallback. |
+| `LARP_HAPTICS_GAIN_DB` | float (dB) | `8.0` | Actuator output gain. |
+| `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs mixer frames, dropped blocks, contention and levels. |
+| `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs R2 vehicle notch state transitions. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
