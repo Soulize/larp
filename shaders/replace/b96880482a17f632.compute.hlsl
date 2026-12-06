@@ -167,7 +167,8 @@ float3 octahedral(precise float x, precise float y)
     precise float y2 = ((0.0f <= y) ? -t : t) + y;
     precise float x2 = ((0.0f <= x) ? -t : t) + x;
     precise float l = mad(z, z, mad(x2, x2, mul_legacy(y2, y2)));
-    precise float r = rsqrt(max(l, 1e-12f));
+    precise float r = (l > 0.0f && isfinite(l)) ? rsqrt(l) : 0.0f;
+    if (!isfinite(r)) r = 0.0f;
     return float3(mul_legacy(x2, r), mul_legacy(y2, r), mul_legacy(r, z));
 }
 
@@ -195,20 +196,20 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // 0xec: the visibility texel: x the triangle (19 bits), y the instance (high 16) and object + 1
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
-    if (vis.y == 0u) return false;
+    bool has_obj = (vis.y & 0xffffu) != 0u;
+    if (vis.y == 0u || !has_obj) return false;
 
     // 0x110-0x1b8.
-    bool has_obj = (vis.y & 0xffffu) != 0u;
-    uint obj = has_obj ? ((vis.y & 0xffffu) - 1u) : 0u;
+    uint obj = (vis.y & 0xffffu) - 1u;
     uint key = srv(g.instances).Load(at(g.instances, (vis.y >> 16u) * 48u + 32u)) & 0xffffu;
-    uint fields = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 8u)) : 0u;
+    uint fields = uav(g.objects).Load(at(g.objects, obj * 12u + 8u));
     uint view = srv(g.key_views).Load(at(g.key_views, key * 8u));
     uint mask_set = (fields & g.c1.x) >> (firstbitlow(g.c1.x) & 31u);
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
     // 0x1bc-0x238.
-    uint w0 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u)) : 0u;
-    uint w1 = has_obj ? uav(g.objects).Load(at(g.objects, obj * 12u + 4u)) : 0u;
+    uint w0 = uav(g.objects).Load(at(g.objects, obj * 12u));
+    uint w1 = uav(g.objects).Load(at(g.objects, obj * 12u + 4u));
     const float k24 = asfloat(0x33800001u);
     precise float bz = float(vis.z & 0xffffffu);
     precise float bw = float(vis.w & 0xffffffu);
