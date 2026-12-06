@@ -25,7 +25,7 @@ This repository contains the compatibility layer's source code. It contains no g
 - **Frame pacing:** retain configurable pipeline wait and NVIDIA DLSS frame generation, with Streamline and Reflex support.
 - **HDR and custom resolutions:** integrate HDR color-space and swap-chain fixes for non-default output resolutions, including resize and fullscreen transitions.
 - **DualSense:** integrate native adaptive triggers, WASAPI audio haptics over USB, controller hot-plug handling and cleanup. Traditional rumble is suppressed while audio haptics are active and restored on fallback.
-- **Packaging:** Windows x64 NVIDIA FULL and UPDATE packages include SDL3 for controller support.
+- **Packaging:** Windows x64 NVIDIA FULL bundles SDL3, Streamline and MFG Unlocker; UPDATE contains the executable and documentation.
 
 ## Downloads and versioning
 
@@ -33,14 +33,14 @@ Use [Releases](https://github.com/Soulize/oh-my-larp/releases) for published bui
 
 | Package | Purpose |
 | --- | --- |
-| FULL | Complete NVIDIA runtime folder with the compiled executable, shader replacements, SDK libraries and SDL3. |
-| UPDATE | Extract over an existing compatible Larp installation to update the executable, SDL3, launcher and environment-variable reference. |
+| FULL | Complete NVIDIA runtime folder with the compiled executable, shader replacements, SDK libraries, SDL3, Streamline, MFG Unlocker and launcher. |
+| UPDATE | Extract over an existing compatible oh-my-larp installation to update the executable and environment-variable reference. Existing launcher and runtime dependencies are retained. |
 
 The [VERSION](VERSION) file uses `<upstream version>-<local revision>`, such as `1.1.12-1`. A version change on `main` triggers a FULL and UPDATE build and publishes a GitHub Release titled `oh-my-larp v1.1.12-1`. Regular commits and manual builds produce UPDATE artifacts in GitHub Actions. The packaged NVIDIA runtime is currently based on upstream v1.1.12.
 
 ## Setup on the reference laptop
 
-1. Extract the FULL package and run `configure.cmd` to select your game folder. For an existing installation, extract the UPDATE package into the Larp root.
+1. Extract the FULL package and run `configure.cmd` to select your game folder. For an existing compatible installation, extract the UPDATE package into the Larp root. Use FULL when installing or refreshing the bundled SDL3, Streamline, MFG Unlocker or launcher.
 2. In Windows Graphics settings, set `Larp\bin\larp.exe` to use the high-performance NVIDIA GPU.
 3. Use `series-s.cmd` for the 8 GB VRAM configuration. The upstream setup guide describes the shader-heap setting and streaming budget for this hardware class.
 4. To use audio haptics, connect the DualSense via USB and close controller remapping software that could intercept the device. Enable Windows HDR before launching with HDR enabled.

@@ -75,8 +75,10 @@ jobs:
           $name = $env:PACKAGE_NAME
           $assets = @("dist/$name-FULL.zip", "dist/$name-UPDATE.zip")
           $notes = @"
-          Windows NVIDIA, SDL3 x64 included.
-          FULL includes the packaged NVIDIA runtime; UPDATE supplies larp.exe, SDL3 and the current launch.ps1.
+          Windows NVIDIA.
+          FULL bundles SDL3 3.4.22, Streamline 2.14.16, MFG Unlocker 1.7.3, and the current launch.ps1.
+          UPDATE supplies larp.exe and documentation; existing launcher and runtime dependencies are retained.
+          Use FULL once to install or refresh the bundled runtime dependencies.
           Commit: $env:GITHUB_SHA
           "@
           if (git tag --list $tag) {
@@ -85,10 +87,14 @@ jobs:
               throw "Release tag $tag already points to a different commit"
             }
           }
-          & gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            & gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
-          } else {
-            & gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "oh-my-larp $tag" --notes $notes
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            & gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              & gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+            } else {
+              & gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "oh-my-larp $tag" --notes $notes
+            }
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 3) { throw 'GitHub Release publication failed' }
+            Start-Sleep -Seconds (5 * $attempt)
           }
-          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release publication failed' }
