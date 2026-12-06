@@ -78,6 +78,7 @@ jobs:
           Windows NVIDIA.
           FULL bundles SDL3 3.4.22, Streamline 2.14.16, MFG Unlocker 1.7.3, and the current launch.ps1.
           Both packages include the replacement shaders compiled from this commit.
+          Upstream v1.2.0 shader translation and PR #521 replacement shader fixes require a shader cache rebuild on upgrade from v1.1.12.
           UPDATE supplies larp.exe, compiled replacement shaders and documentation; existing launcher and runtime dependencies are retained.
           Use FULL once to install or refresh the bundled runtime dependencies.
           Commit: $env:GITHUB_SHA
