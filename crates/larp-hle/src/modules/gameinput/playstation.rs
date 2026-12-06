@@ -1616,6 +1616,20 @@ mod host {
         let mut sent_haptics = false;
         let mut retry_after: Option<Instant> = None;
         let mut bt_seq: u8 = 0;
+        // Explicitly clear resistance left by a previous session before
+        // processing any new title effects. Keep the normal retry path if
+        // the initial release cannot be confirmed.
+        if kind == Sony::DualSense && reports.output > 0 && !wrote.is_null() {
+            let report = release_report(kind, bluetooth, reports.output, false, bt_seq);
+            if bluetooth {
+                bt_seq = bt_seq.wrapping_add(1) & 0x0F;
+            }
+            if write(handle, wrote, &report) {
+                sent_triggers = Triggers::default();
+            } else {
+                tracing::debug!(pad = kind.name(), bluetooth, "DualSense initial trigger release did not go out");
+            }
+        }
         let why = 'pad: loop {
             if RELEASING.load(Ordering::Acquire) {
                 break 'pad "exiting";
@@ -1741,14 +1755,21 @@ mod host {
                 wanted = asked;
             }
         };
-        if RELEASING.load(Ordering::Acquire) {
+        let exiting = RELEASING.load(Ordering::Acquire);
+        // Release on both normal disconnect and process shutdown. Mark the
+        // reader as releasing so a concurrent shutdown does not cancel its
+        // bounded final output write.
+        if exiting || kind == Sony::DualSense {
             if let Some(pad) = lock().iter_mut().find(|pad| pad.id == id) {
                 pad.releasing = true;
             }
             if reports.output > 0 && !wrote.is_null() {
-                let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some(), bt_seq);
-                let _ = write(handle, wrote, &report);
+                let report = release_report(
+                    kind, bluetooth, reports.output, exiting && sent_lightbar.is_some(), bt_seq,
+                );
+                if !write(handle, wrote, &report) {
+                    tracing::debug!(pad = kind.name(), bluetooth, "PlayStation release report did not go out");
+                }
             }
         }
         tracing::info!(
