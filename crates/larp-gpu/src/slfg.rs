@@ -717,6 +717,8 @@ struct State {
     stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    /// Render, motion-vector and output sizes of the last usable present.
+    previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -826,6 +828,8 @@ pub(crate) fn before_present(
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -840,11 +844,11 @@ pub(crate) fn before_present(
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
+    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let has_hudless = hudless.is_some();
     let has_ui = ui_color.is_some();
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants();
+        let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -887,7 +891,6 @@ pub(crate) fn before_present(
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
-            camera = f.camera,
             hudless = has_hudless,
             ui_color = has_ui,
             near = constants.camera_near,
@@ -920,6 +923,9 @@ pub(crate) fn before_present(
         }
     }
     switch(functions, state, tagged, wanted, size);
+    if tagged && state.on {
+        state.previous_sizes = sizes;
+    }
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1065,6 +1071,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
 }
