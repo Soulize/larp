@@ -1,47 +1,88 @@
-name: Windows NVIDIA DualSense and HDR release
+name: Windows NVIDIA DualSense and HDR build
 
 on:
   push:
-    branches:
-      - community/dualsense-hdr
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Determine release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'VERSION must contain a numeric major.minor.patch version'
+          }
+          $publish = $false
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $before = (Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json).before
+            if ($before -and $before -notmatch '^0+$') {
+              $entry = git ls-tree $before -- VERSION
+              if ($LASTEXITCODE -ne 0) { throw 'Could not inspect previous version' }
+              if ($entry) {
+                $previous = (git show "$($before):VERSION").Trim()
+                if ($LASTEXITCODE -ne 0) { throw 'Could not read previous version' }
+                $publish = $previous -ne $version
+              }
+            }
+          }
+          $name = "larp-v$version-dualsense-hdr-windows-nvidia"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
       - name: Build Windows NVIDIA runtime
         shell: pwsh
         run: |
           rustup show
           cargo build --locked --release -p larp
           if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
-      - name: Package NVIDIA FULL and UPDATE
+      - name: Package NVIDIA UPDATE
+        if: steps.version.outputs.publish != 'true'
         shell: pwsh
         run: ./.github/scripts/package-windows-nvidia-dualsense-hdr.ps1
+      - name: Package NVIDIA FULL and UPDATE
+        if: steps.version.outputs.publish == 'true'
+        shell: pwsh
+        run: ./.github/scripts/package-windows-nvidia-dualsense-hdr.ps1 -IncludeFull
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-v1.1.12-dualsense-hdr-windows-nvidia
+          name: ${{ steps.version.outputs.name }}-${{ github.sha }}
           path: dist/*.zip
           if-no-files-found: error
       - name: Publish GitHub Release
+        if: steps.version.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          PACKAGE_NAME: ${{ steps.version.outputs.name }}
         run: |
-          $tag = "v1.1.12-dualsense-hdr-$($env:GITHUB_SHA.Substring(0, 7))"
-          $name = 'larp-v1.1.12-dualsense-hdr-windows-nvidia'
+          $tag = "v$env:RELEASE_VERSION-dualsense-hdr"
+          $name = $env:PACKAGE_NAME
           $assets = @("dist/$name-FULL.zip", "dist/$name-UPDATE.zip")
           $notes = @"
-          Upstream main 8d685b6 with feature/dualsense-ps5 (4bbd030), fix/custom-resolution-hdr (5ece88a), and dynamic oversized swap-chain handling after ResizeBuffers and Alt+Enter.
-          Windows NVIDIA, SDL3 x64 included. FULL includes the official v1.1.12 NVIDIA runtime; UPDATE replaces larp.exe and supplies SDL3.
+          Windows NVIDIA, SDL3 x64 included.
+          FULL includes the packaged NVIDIA runtime; UPDATE replaces larp.exe and supplies SDL3.
           Commit: $env:GITHUB_SHA
           "@
+          if (git tag --list $tag) {
+            $target = git rev-parse "$($tag)^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $target -ne $env:GITHUB_SHA) {
+              throw "Release tag $tag already points to a different commit"
+            }
+          }
           & gh release view $tag --repo $env:GITHUB_REPOSITORY --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             & gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
