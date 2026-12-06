@@ -82,9 +82,9 @@ impl Usage {
 }
 
 /// A user's arenas.
-pub(crate) struct Staging {
+pub(crate) struct Staging<B = ID3D12Resource> {
     // Keep indices stable while queued pieces still refer to them.
-    arenas: Vec<Option<Arena>>,
+    arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
     /// The name its arenas are given on the host.
@@ -96,7 +96,39 @@ pub(crate) struct Staging {
 // SAFETY: the arenas' mappings are written only by the holder of the
 // `Staging` (each user keeps it behind its own lock); D3D12 objects are
 // free-threaded.
-unsafe impl Send for Staging {}
+unsafe impl<B: Send> Send for Staging<B> {}
+
+impl<B> Staging<B> {
+    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
+    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
+    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
+        let mut idle = 0usize;
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if Some(i) == self.current {
+                continue;
+            }
+            let Some(arena) = slot.as_mut() else {
+                continue;
+            };
+            if arena.usage.reusable(finished) {
+                if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
+                    released.push(slot.take().unwrap().buffer);
+                } else {
+                    idle += 1;
+                }
+            }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
+        }
+        if self.arenas.is_empty() && self.arenas.capacity() > MAX_IDLE_ARENAS {
+            self.arenas.shrink_to_fit();
+        }
+        released
+    }
+}
 
 impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
@@ -205,46 +237,6 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut and leaves all hot-path
-    /// `cut()` calls free of deallocation. The caller drops the returned buffers
-    /// outside its lock.
-    pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
-        trim_idle_arenas(&mut self.arenas, self.current, finished, now)
-    }
-}
-
-fn trim_idle_arenas<B>(
-    arenas: &mut Vec<Option<Arena<B>>>,
-    current: Option<usize>,
-    finished: u64,
-    now: u64,
-) -> Vec<B> {
-    let mut idle = 0usize;
-    let mut released = Vec::new();
-    for (i, slot) in arenas.iter_mut().enumerate() {
-        if Some(i) == current {
-            continue;
-        }
-        let Some(arena) = slot.as_mut() else {
-            continue;
-        };
-        let expired = arena.usage.expired(finished, now);
-        if arena.usage.reusable(finished) {
-            if expired || idle >= MAX_IDLE_ARENAS {
-                released.push(slot.take().unwrap().buffer);
-            } else {
-                idle += 1;
-            }
-        }
-    }
-    while arenas.last().is_some_and(Option::is_none) {
-        arenas.pop();
-    }
-    if arenas.is_empty() && arenas.capacity() > MAX_IDLE_ARENAS {
-        arenas.shrink_to_fit();
-    }
-    released
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
@@ -420,6 +412,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         struct TrackedBuffer {
+            id: usize,
             lock_held: Arc<AtomicBool>,
             drops: Arc<AtomicUsize>,
             observed_lock_held_on_drop: Arc<AtomicBool>,
@@ -438,33 +431,39 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let observed_lock_held_on_drop = Arc::new(AtomicBool::new(false));
 
-        let make_arena = |used: u64, sent_in: u64| {
+        let make_arena = |id: usize, sent_in: u64| {
             Some(Arena {
                 buffer: TrackedBuffer {
+                    id,
                     lock_held: lock_held.clone(),
                     drops: drops.clone(),
                     observed_lock_held_on_drop: observed_lock_held_on_drop.clone(),
                 },
                 data: std::ptr::null_mut(),
-                used,
+                used: ARENA,
                 usage: Usage { waiting: 0, sent_in, idle_since: None },
             })
         };
 
         let mut initial = Vec::new();
-        for _ in 0..=MAX_IDLE_ARENAS + 2 {
-            initial.push(make_arena(ARENA, 5));
+        for id in 0..=MAX_IDLE_ARENAS + 2 {
+            initial.push(make_arena(id, 5));
         }
-        let state = Mutex::new(initial);
-        let current = Some(MAX_IDLE_ARENAS + 2);
+        let staging = Mutex::new(Staging {
+            arenas: initial,
+            current: Some(MAX_IDLE_ARENAS + 2),
+            name: "test upload",
+            made: |_, _| {},
+        });
 
         let evicted = {
-            let mut guard = state.lock().unwrap();
+            let mut guard = staging.lock().unwrap();
             lock_held.store(true, Ordering::Release);
-            let released = trim_idle_arenas(&mut guard, current, 5, 0);
+            let released = guard.trim(5, 0);
             // Evicted buffers must still be alive until after the outer lock is released.
             assert_eq!(drops.load(Ordering::Relaxed), 0);
-            assert_eq!(released.len(), 2);
+            let evicted_ids: Vec<usize> = released.iter().map(|b| b.id).collect();
+            assert_eq!(evicted_ids, vec![4, 5]);
             lock_held.store(false, Ordering::Release);
             released
         };
@@ -472,5 +471,67 @@ mod tests {
         drop(evicted);
         assert_eq!(drops.load(Ordering::Relaxed), 2);
         assert!(!observed_lock_held_on_drop.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn trim_skips_current_and_non_reusable_and_pops_trailing_none() {
+        let make_arena = |id: usize, waiting: u32, sent_in: u64, idle_since: Option<u64>| {
+            Some(Arena {
+                buffer: id,
+                data: std::ptr::null_mut(),
+                used: ARENA,
+                usage: Usage { waiting, sent_in, idle_since },
+            })
+        };
+
+        // Layout:
+        // 0: None (interior hole - must stay to keep later indices stable)
+        // 1: waiting > 0 (not reusable - skipped even though idle_since is old)
+        // 2: sent_in > finished (not reusable - skipped)
+        // 3: current (reusable & expired, but current - skipped)
+        // 4: reusable & expired - evicted without consuming idle cap
+        // 5..=8: 4 reusable non-expired idle arenas - retained up to MAX_IDLE_ARENAS
+        // 9..=10: excess trailing idle arenas - evicted and popped as trailing None
+        // 11: pre-existing trailing None - popped
+        let mut staging = Staging {
+            arenas: vec![
+                None,
+                make_arena(1, 1, 5, Some(0)),
+                make_arena(2, 0, 11, Some(0)),
+                make_arena(3, 0, 5, Some(0)),
+                make_arena(4, 0, 5, Some(0)),
+                make_arena(5, 0, 5, Some(IDLE_MS)),
+                make_arena(6, 0, 5, Some(IDLE_MS)),
+                make_arena(7, 0, 5, Some(IDLE_MS)),
+                make_arena(8, 0, 5, Some(IDLE_MS)),
+                make_arena(9, 0, 5, Some(IDLE_MS)),
+                make_arena(10, 0, 5, Some(IDLE_MS)),
+                None,
+            ],
+            current: Some(3),
+            name: "test upload",
+            made: |_, _| {},
+        };
+
+        let released = staging.trim(10, IDLE_MS + 1);
+        assert_eq!(released, vec![4, 9, 10]);
+        // Trailing None slots (9, 10, 11) were popped; interior None at 0 & 4 stay.
+        assert_eq!(staging.arenas.len(), 9);
+        assert!(staging.arenas[0].is_none());
+        assert_eq!(staging.arenas[1].as_ref().unwrap().buffer, 1);
+        assert_eq!(staging.arenas[2].as_ref().unwrap().buffer, 2);
+        assert_eq!(staging.arenas[3].as_ref().unwrap().buffer, 3);
+        assert!(staging.arenas[4].is_none());
+        for slot in 5..=8 {
+            assert_eq!(staging.arenas[slot].as_ref().unwrap().buffer, slot);
+        }
+
+        // Emptying all remaining arenas shrinks capacity when over MAX_IDLE_ARENAS.
+        staging.current = None;
+        staging.arenas[1].as_mut().unwrap().usage.waiting = 0;
+        let released = staging.trim(11, 2 * IDLE_MS + 2);
+        assert_eq!(released, vec![1, 2, 3, 5, 6, 7, 8]);
+        assert!(staging.arenas.is_empty());
+        assert_eq!(staging.arenas.capacity(), 0);
     }
 }
