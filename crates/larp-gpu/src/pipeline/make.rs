@@ -222,6 +222,12 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether it is a 3D mesh-shader graphics pipeline (recurring world
+    /// geometry, never a one-time 2D LUT or decoration bake pass).
+    fn is_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
+
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -488,15 +494,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+        let is_mesh = p.is_mesh();
+        if use_wait_budget(p.lasting(), is_mesh, p.dropped_once.load(Ordering::Relaxed))
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
+            if !is_mesh && p.made.get().is_none() {
+                // Non-mesh graphics pipeline lost a draw to the budget once;
+                // the next ask waits in full (below), so an unknown one-time
+                // 2D bake can only be lost once, never forever (#335).
+                // Mesh pipelines are recurring 3D geometry and stay budgeted
+                // so driving into new areas never stalls title threads.
                 p.dropped_once.store(true, Ordering::Relaxed);
             }
         } else if waits_for_all() {
@@ -509,6 +517,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// Whether `ready` should stay within `LARP_PIPELINE_WAIT_MS` instead of
+/// falling back to an unbounded `wait_for`.
+fn use_wait_budget(lasting: bool, is_mesh: bool, dropped_once: bool) -> bool {
+    !lasting && (is_mesh || !dropped_once)
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -1781,6 +1795,47 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn mesh_pipelines_stay_budgeted_while_lasting_and_dropped_2d_wait_in_full() {
+        let mk = |stages: &[(&'static str, &str)]| {
+            let shaders = stages
+                .iter()
+                .map(|&(stage, hash)| {
+                    Arc::new(Shader {
+                        stage,
+                        hash: hash.to_owned(),
+                        container: Default::default(),
+                        translated: OnceLock::new(),
+                        quad: OnceLock::new(),
+                    })
+                })
+                .collect();
+            Pending::new(shaders, None)
+        };
+
+        let mesh_ps = mk(&[("mesh", "8f690b0f5dbbce02"), ("pixel", "271a87c54ac648a5")]);
+        let amp_mesh_ps = mk(&[("amplification", "1111111111111111"), ("mesh", "2222222222222222"), ("pixel", "3333333333333333")]);
+        let vert_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")]);
+        let bake_ps = mk(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])]);
+        let compute = mk(&[("compute", "cccccccccccccccc")]);
+
+        assert!(mesh_ps.is_mesh() && !mesh_ps.lasting());
+        assert!(amp_mesh_ps.is_mesh() && !amp_mesh_ps.lasting());
+        assert!(!vert_ps.is_mesh() && !vert_ps.lasting());
+        assert!(!bake_ps.is_mesh() && bake_ps.lasting());
+        assert!(!compute.is_mesh() && compute.lasting());
+
+        // Lasting pipelines (compute + BAKE_PIXEL_SHADERS) never use budgeted drops.
+        assert!(!use_wait_budget(true, false, false));
+        assert!(!use_wait_budget(true, true, false));
+        // Unknown non-mesh 2D pipelines keep #335's dropped_once full-wait guard.
+        assert!(use_wait_budget(false, false, false));
+        assert!(!use_wait_budget(false, false, true));
+        // 3D mesh pipelines stay budgeted even across repeated draws/frames.
+        assert!(use_wait_budget(false, true, false));
+        assert!(use_wait_budget(false, true, true));
     }
 
     #[test]
