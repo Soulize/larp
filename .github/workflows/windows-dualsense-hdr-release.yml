@@ -76,7 +76,7 @@ jobs:
           $assets = @("dist/$name-FULL.zip", "dist/$name-UPDATE.zip")
           $notes = @"
           Windows NVIDIA, SDL3 x64 included.
-          FULL includes the packaged NVIDIA runtime; UPDATE replaces larp.exe and supplies SDL3.
+          FULL includes the packaged NVIDIA runtime; UPDATE supplies larp.exe, SDL3 and the current launch.ps1.
           Commit: $env:GITHUB_SHA
           "@
           if (git tag --list $tag) {

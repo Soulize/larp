@@ -73,7 +73,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "+hdr", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -95,7 +95,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[
+            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            ("look.section.dstorage", &["+dstorage_io", "+dstorage_workers"]),
+        ],
     ),
     (
         "look.tab.upscaling",
@@ -109,7 +112,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "+pipeline_wait_ms"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -290,6 +293,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     && s.opts[o].env.is_none()
                 {
                     menu::change(s, o, None);
+                } else if let Item::Start(i) = *item
+                    && super::extra::has_start_default(i)
+                    && !super::extra::fixed(i)
+                {
+                    super::extra::set(s, i, 0);
                 }
             }
             s.menu.look.ask_reset = false;
@@ -579,15 +587,17 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    let pending = super::extra::pending(s, i);
+                    pending_any |= pending;
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
                         label: t(&format!("look.start.{}.label", o.key)).to_owned(),
-                        value: values[at].clone(),
+                        value: super::extra::shown(s, i),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
                         dim: fixed,
-                        pending: false,
+                        pending,
                     }
                 }
                 Item::See => Line::Row {

@@ -113,7 +113,7 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
+                    Target::Upscaler => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
                     _ => display_choice(self.def.target, ours),
@@ -355,7 +355,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::FrameGeneration => {
-            larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+            larp_gpu::dlssfg::ask(value.unwrap_or(2.0) as u32);
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
@@ -363,7 +363,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
-        Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(Some(value.unwrap_or(1.0) as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -424,7 +424,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{apply_start_defaults, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -638,7 +638,7 @@ pub fn load(path: PathBuf) {
         "settings       {}: {}{}",
         path.display(),
         if set.is_empty() {
-            "every option at default (the title's own values)".to_owned()
+            "every option at default".to_owned()
         } else {
             format!(
                 "{} of {} options set: {}",

@@ -62,6 +62,7 @@ if ($licenses.Count -gt 0) {
 }
 
 Copy-Item -LiteralPath 'target/release/larp.exe' -Destination "$update/bin"
+Copy-Item -LiteralPath '.github/scripts/launch.ps1' -Destination "$update/bin/launch.ps1"
 Copy-Item -LiteralPath 'docs/environment-variables.md' -Destination "$update/environment-variables.md"
 $build = @"
 oh-my-larp v$version (Windows NVIDIA)
@@ -77,7 +78,7 @@ shader replacements, and other runtime SDK files are preserved.
 "@
 
 if ($IncludeFull) {
-    Copy-Item -LiteralPath "$update/bin/larp.exe", "$update/bin/SDL3.dll", "$update/bin/SDL3-LICENSE.txt" -Destination "$full/bin" -Force
+    Copy-Item -LiteralPath "$update/bin/larp.exe", "$update/bin/SDL3.dll", "$update/bin/SDL3-LICENSE.txt", "$update/bin/launch.ps1" -Destination "$full/bin" -Force
     if (Test-Path -LiteralPath "$full/docs" -PathType Container) {
         Copy-Item -LiteralPath 'docs/environment-variables.md' -Destination "$full/docs/environment-variables.md" -Force
     }
@@ -91,7 +92,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 if ($IncludeFull) {
     $required = @(
         'configure.cmd', 'series-s.cmd', 'series-x.cmd',
-        'bin/larp.exe', 'bin/SDL3.dll', 'bin/SDL3-LICENSE.txt',
+        'bin/larp.exe', 'bin/SDL3.dll', 'bin/SDL3-LICENSE.txt', 'bin/launch.ps1',
         'bin/D3D12/D3D12Core.dll', 'bin/dlss/nvngx_dlss.dll', 'bin/fsr',
         'bin/shader-replace'
     )

@@ -69,12 +69,64 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: "mfg_unlocker", store: Store::Menu, values: ON_OFF, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
         store: Store::Menu,
-        values: &[("ngx", "look.fg_backend.larp"), ("streamline", "Streamline")],
+        values: &[("streamline", "Streamline"), ("ngx", "look.fg_backend.larp")],
         first: Some("LARP_FG_BACKEND"),
+    },
+    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
+    Start {
+        key: "pipeline_wait_ms",
+        store: Store::Menu,
+        values: &[
+            ("8", "8 ms"),
+            ("0", "menu.choice.off"),
+            ("1", "1 ms"),
+            ("2", "2 ms"),
+            ("4", "4 ms"),
+            ("6", "6 ms"),
+            ("10", "10 ms"),
+            ("12", "12 ms"),
+            ("16", "16 ms"),
+            ("24", "24 ms"),
+            ("32", "32 ms"),
+        ],
+        first: Some("LARP_PIPELINE_WAIT_MS"),
+    },
+    Start {
+        key: "dstorage_io",
+        store: Store::Menu,
+        values: &[("handles", "handles"), ("one", "one"), ("overlapped", "overlapped"), ("direct", "direct")],
+        first: Some("LARP_DSTORAGE_IO"),
+    },
+    Start {
+        key: "dstorage_workers",
+        store: Store::Menu,
+        values: &[
+            ("auto", "menu.choice.auto"),
+            ("all", "look.start.dstorage_workers.all"),
+            ("1", "1"),
+            ("2", "2"),
+            ("3", "3"),
+            ("4", "4"),
+            ("5", "5"),
+            ("6", "6"),
+            ("7", "7"),
+            ("8", "8"),
+            ("10", "10"),
+            ("12", "12"),
+            ("14", "14"),
+            ("16", "16"),
+            ("18", "18"),
+            ("20", "20"),
+            ("24", "24"),
+            ("32", "32"),
+            ("48", "48"),
+            ("64", "64"),
+        ],
+        first: Some("LARP_DSTORAGE_WORKERS"),
     },
     Start { key: "perf_overlay", store: Store::Menu, values: OFF_ON, first: Some("LARP_PERF_OVERLAY") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
@@ -184,12 +236,74 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
+/// Startup settings whose defaults are applied even when no menu file exists.
+const START_DEFAULT_KEYS: &[&str] = &[
+    "mfg_unlocker", "fg_backend", "hdr", "pipeline_wait_ms", "dstorage_io", "dstorage_workers",
+];
+
+pub(super) fn has_start_default(i: usize) -> bool {
+    START_DEFAULT_KEYS.contains(&STARTS[i].key)
+}
+
+/// The primary environment variable takes precedence over its legacy alias.
+fn start_env(o: &Start) -> Option<String> {
+    std::env::var(o.first?).ok().or_else(|| match o.key {
+        "hdr" => std::env::var("DARNER_HDR").ok(),
+        "dstorage_workers" => std::env::var("DARNER_DSTORAGE_WORKERS").ok(),
+        _ => None,
+    })
+}
+
+fn env_choice(o: &Start, raw: &str) -> String {
+    match o.key {
+        "hdr" => (if raw.trim() == "1" { "1" } else { "0" }).to_owned(),
+        "mfg_unlocker" => {
+            (if matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") {
+                "1"
+            } else {
+                "0"
+            }).to_owned()
+        }
+        _ => raw.trim().to_ascii_lowercase(),
+    }
+}
+
+fn configured_value(o: &Start, kept: Option<&str>) -> &'static str {
+    o.values.iter()
+        .find(|(value, _)| kept == Some(*value))
+        .unwrap_or(&o.values[0]).0
+}
+
+/// Apply the saved startup choices, or their defaults, before the advisor,
+/// mods, graphics initialization and DirectStorage can read the environment.
+/// Mark them as menu-owned so a restart loads the next saved choices.
+pub fn apply_start_defaults(settings: &std::path::Path) {
+    let values = super::menu_values(settings);
+    for o in STARTS.iter().filter(|o| START_DEFAULT_KEYS.contains(&o.key)) {
+        let Some(var) = o.first else { continue };
+        if start_env(o).is_some() {
+            continue;
+        }
+        let value = configured_value(o, values.get(o.key).map(String::as_str));
+        // SAFETY: called by larp run before worker threads or graphics setup.
+        unsafe { std::env::set_var(var, value) };
+        set_by_menu(var);
+        println!("settings       menu: {var}={value}");
+    }
+}
+
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if has_start_default(i) && fixed(i) {
+        if let Some(value) = start_env(o) {
+            let value = env_choice(o, &value);
+            return o.values.iter().position(|(v, _)| *v == value).unwrap_or(0);
+        }
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
@@ -201,9 +315,40 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => {
+            let given = if has_start_default(i) {
+                start_env(&STARTS[i]).is_some()
+            } else {
+                std::env::var_os(var).is_some_and(|v| !v.is_empty())
+            };
+            given && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var)
+        }
         None => false,
     }
+}
+
+/// The displayed value also reflects an explicit environment override,
+/// including numeric values outside the menu's choices.
+pub(super) fn shown(s: &State, i: usize) -> String {
+    let o = &STARTS[i];
+    if has_start_default(i) && fixed(i) {
+        if let Some(raw) = start_env(o) {
+            let value = env_choice(o, &raw);
+            return o.values.iter().find(|(v, _)| *v == value)
+                .map_or(value, |(_, label)| name(label).to_owned());
+        }
+    }
+    name(o.values[current(s, i)].1).to_owned()
+}
+
+/// A startup change is pending while the process still uses its old choice.
+pub(super) fn pending(s: &State, i: usize) -> bool {
+    if !has_start_default(i) || fixed(i) {
+        return false;
+    }
+    let o = &STARTS[i];
+    let running = start_env(o).unwrap_or_else(|| o.values[0].0.to_owned());
+    env_choice(o, &running) != o.values[current(s, i)].0
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -463,6 +608,23 @@ mod tests {
                 "{key} must remain a tested picture setting"
             );
             assert!(super::super::parse(setting, value).is_some(), "{key} must offer {value}");
+        }
+    }
+
+    #[test]
+    fn fork_start_defaults_keep_explicit_menu_choices() {
+        for (key, default, alternative) in [
+            ("mfg_unlocker", "1", "0"),
+            ("fg_backend", "streamline", "ngx"),
+            ("hdr", "0", "1"),
+            ("pipeline_wait_ms", "8", "0"),
+            ("dstorage_io", "handles", "direct"),
+            ("dstorage_workers", "auto", "12"),
+        ] {
+            let i = start(key).expect("startup option");
+            assert!(has_start_default(i));
+            assert_eq!(configured_value(&STARTS[i], None), default);
+            assert_eq!(configured_value(&STARTS[i], Some(alternative)), alternative);
         }
     }
 

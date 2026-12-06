@@ -21,12 +21,14 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR output was opted in via `LARP_HDR=1`.
+/// HDR is a startup choice: the menu applies it before graphics initialization.
+/// A restart rebuilds the swap chain and its cached display capabilities.
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        std::env::var("LARP_HDR")
+            .or_else(|_| std::env::var("DARNER_HDR"))
+            .is_ok_and(|v| asked_on(&v))
     })
 }
 

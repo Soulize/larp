@@ -34,7 +34,7 @@ Use [Releases](https://github.com/Soulize/oh-my-larp/releases) for published bui
 | Package | Purpose |
 | --- | --- |
 | FULL | Complete NVIDIA runtime folder with the compiled executable, shader replacements, SDK libraries and SDL3. |
-| UPDATE | Extract over an existing compatible Larp installation to update the executable, SDL3 and environment-variable reference. |
+| UPDATE | Extract over an existing compatible Larp installation to update the executable, SDL3, launcher and environment-variable reference. |
 
 The [VERSION](VERSION) file uses `<upstream version>-<local revision>`, such as `1.1.12-1`. A version change on `main` triggers a FULL and UPDATE build and publishes a GitHub Release titled `oh-my-larp v1.1.12-1`. Regular commits and manual builds produce UPDATE artifacts in GitHub Actions. The packaged NVIDIA runtime is currently based on upstream v1.1.12.
 
@@ -45,30 +45,21 @@ The [VERSION](VERSION) file uses `<upstream version>-<local revision>`, such as 
 3. Use `series-s.cmd` for the 8 GB VRAM configuration. The upstream setup guide describes the shader-heap setting and streaming budget for this hardware class.
 4. To use audio haptics, connect the DualSense via USB and close controller remapping software that could intercept the device. Enable Windows HDR before launching with HDR enabled.
 
-### Reference launch settings
+### Default settings
 
-The following PowerShell example is intended to be run from the Larp runtime folder. Adjust the upscaling ratio and frame-rate target for the workload.
+The reference configuration is applied automatically. Open the new F10 settings menu to change it.
 
-```powershell
-$env:LARP_RESOLUTION = '2560x1440'
-$env:LARP_DISPLAY_MODE = 'borderless'
-$env:LARP_UPSCALER = 'dlss'
-$env:LARP_UPSCALER_SCALE = '0.5'
-$env:LARP_FRAME_RATE = '60'
-$env:LARP_FRAME_GENERATION = '2x'
-$env:LARP_FRAME_GENERATOR = 'dlss'
-$env:LARP_FG_BACKEND = 'streamline'
-$env:LARP_MFG_UNLOCKER = '1'
-$env:LARP_PIPELINE_WAIT_MS = '8'
-$env:LARP_DSTORAGE_IO = 'handles'
-$env:LARP_DSTORAGE_WORKERS = 'auto'
-$env:LARP_HDR = '1'
-$env:LARP_DS_TRIGGERS = '1'
-$env:LARP_DS_HAPTICS = '1'
-$env:LARP_HAPTICS_GAIN_DB = '8'
+| Setting | Default |
+| --- | --- |
+| Frame generation | 3x |
+| Frame generator | DLSS |
+| Frame generation pacing | NVIDIA Streamline |
+| MFG Unlocker | On |
+| Pipeline wait budget | 8 ms |
+| DirectStorage I/O | handles |
+| DirectStorage workers | auto |
 
-.\series-s.cmd
-```
+The frame generation multiplier and generator can be changed during play. Startup settings, including HDR under Display, are saved and applied after restarting the game. Explicit environment variables override the corresponding menu preferences. Select 2560 × 1440 in Display for the reference laptop; enable Windows HDR before turning HDR on.
 
 ## Documentation
 
