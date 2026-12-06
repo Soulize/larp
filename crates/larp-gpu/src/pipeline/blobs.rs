@@ -648,31 +648,127 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(bytes))
 }
 
+/// Maximum queued pipeline blob bytes awaiting background disk write.
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// Byte-bounded admission to the background writer. An oversized blob is
+/// allowed only when the queue is empty; saturated callers never wait for I/O.
+struct QueueBudget {
+    limit: usize,
+    used: Arc<Mutex<usize>>,
+}
+
+impl QueueBudget {
+    fn new(limit: usize) -> Self {
+        Self { limit, used: Arc::new(Mutex::new(0)) }
+    }
+
+    fn reserve(&self, bytes: usize) -> Option<QueueReservation> {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        let next = used.checked_add(bytes)?;
+        if *used != 0 && next > self.limit {
+            return None;
+        }
+        *used = next;
+        Some(QueueReservation { used: self.used.clone(), bytes })
+    }
+}
+
+/// Owns the reservation through send failure, receiver shutdown and write
+/// completion, including unwinding. Each reservation is released exactly once.
+struct QueueReservation {
+    used: Arc<Mutex<usize>>,
+    bytes: usize,
+}
+
+impl Drop for QueueReservation {
+    fn drop(&mut self) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.bytes;
+    }
+}
+
+static WRITER_BUDGET: std::sync::LazyLock<QueueBudget> =
+    std::sync::LazyLock::new(|| QueueBudget::new(MAX_QUEUE_BYTES));
+
+/// A queued write owns its pending-map entry and reservation until completion.
+struct QueuedEntry {
+    dir: PathBuf,
+    pending: Arc<Pending>,
+    name: String,
+    blob: Arc<[u8]>,
+    replace: bool,
+    _reservation: QueueReservation,
+}
+
+impl Drop for QueuedEntry {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(&self.name).is_some_and(|entry| Arc::ptr_eq(entry, &self.blob)) {
+            pending.remove(&self.name);
+        }
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
+        COUNTS.queue.fetch_sub(1, Relaxed);
+    }
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry(QueuedEntry),
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs.
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    keep_with_budget(store, &WRITER_BUDGET, name, blob, replace);
+}
+
+fn keep_with_budget(store: &Store, budget: &QueueBudget, name: &str, blob: Arc<[u8]>, replace: bool) -> bool {
+    if store.entries.is_none() {
+        store.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_owned(), blob);
+        return true;
+    }
+    let Some(reservation) = budget.reserve(blob.len()) else {
+        return false;
+    };
+    let Some(sender) = writer() else {
+        return false;
+    };
+    enqueue_entry(store, sender, name, blob, replace, reservation)
+}
+
+/// Serialize publication and enqueue so replacement writes preserve their
+/// order. A rejected job is dropped only after the pending lock is released.
+fn enqueue_entry(
+    store: &Store,
+    sender: &Mutex<Sender<Job>>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+    reservation: QueueReservation,
+) -> bool {
+    let Some(dir) = &store.entries else { return false };
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
-    let Some(dir) = &store.entries else { return };
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
+    let job = Job::Entry(QueuedEntry {
         dir: dir.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
         replace,
-    }) {
-        pending.remove(name);
-        COUNTS.queue.fetch_sub(1, Relaxed);
-    }
+        _reservation: reservation,
+    });
+    let failed = sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).err();
+    drop(pending);
+    let sent = failed.is_none();
+    drop(failed);
+    sent
 }
 
 /// The entries given to the writer and not written yet.
@@ -680,19 +776,9 @@ pub(crate) fn queued_writes() -> u64 {
     COUNTS.queue.load(Relaxed)
 }
 
-/// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
-    }
-    COUNTS.queue.fetch_sub(1, Relaxed);
-}
-
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
+fn writer() -> Option<&'static Mutex<Sender<Job>>> {
     static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
+    WRITER.get_or_init(|| {
         let (sender, jobs) = channel::<Job>();
         let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
             // Below the title's threads and ours that it waits for.
@@ -703,10 +789,7 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                    }
+                    Job::Entry(entry) => write(&entry.dir, &entry.name, &entry.blob, entry.replace),
                     Job::Created => {
                         save_created();
                         say("a save of the list");
@@ -721,10 +804,12 @@ fn send(job: Job) -> bool {
                 None
             }
         }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    }).as_ref()
+}
+
+/// Sends a job to the writer, started on first use.
+fn send(job: Job) -> bool {
+    writer().is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary

@@ -313,3 +313,73 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
+    let budget = QueueBudget::new(1024);
+    let oversized = budget.reserve(4096).unwrap();
+    assert!(budget.reserve(1).is_none());
+    drop(oversized);
+    let first = budget.reserve(512).unwrap();
+    let second = budget.reserve(512).unwrap();
+    assert!(budget.reserve(1).is_none());
+    drop(first);
+    assert!(budget.reserve(256).is_some());
+    drop(second);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+}
+
+#[test]
+fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = QueueBudget::new(1024);
+    let _full = budget.reserve(1024).unwrap();
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    assert!(!entry(&store).exists());
+    assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
+    assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
+    assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
+}
+
+#[test]
+fn blob_queue_releases_reservation_and_pending_on_send_failure_and_receiver_drop() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let budget = QueueBudget::new(1024);
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    let (sender, receiver) = channel::<Job>();
+    let sender = Mutex::new(sender);
+    drop(receiver);
+    assert!(!enqueue_entry(&store, &sender, PSO, blob.clone(), false, budget.reserve(blob.len()).unwrap()));
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+
+    let (sender, receiver) = channel::<Job>();
+    let sender = Mutex::new(sender);
+    assert!(enqueue_entry(&store, &sender, PSO, blob.clone(), false, budget.reserve(blob.len()).unwrap()));
+    assert_eq!(*budget.used.lock().unwrap(), blob.len());
+    drop(receiver);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn blob_queue_releases_reservation_after_write_failure() {
+    let scratch = Scratch::new();
+    let mut store = disk(&scratch.0, A);
+    let blocked = scratch.0.join("not-a-directory");
+    fs::write(&blocked, b"file").unwrap();
+    store.entries = Some(blocked);
+    let budget = QueueBudget::new(1024);
+    let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    let (sender, receiver) = channel::<Job>();
+    assert!(enqueue_entry(&store, &Mutex::new(sender), PSO, blob.clone(), false, budget.reserve(blob.len()).unwrap()));
+    let Job::Entry(job) = receiver.recv().unwrap() else { panic!("expected blob write") };
+    write(&job.dir, &job.name, &job.blob, job.replace);
+    drop(job);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
+    assert!(store.pending.lock().unwrap().is_empty());
+}
