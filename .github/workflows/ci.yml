@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 124950316b1fcc8d3c06a64a67950ed957fb5502
+          ref: 8c622750c42e1ab844bfe83c325647a544776a0c
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -41,7 +41,7 @@ jobs:
       - name: Upload HDR test binary (7-day artifact)
         uses: actions/upload-artifact@v4
         with:
-          name: larp-custom-resolution-hdr-1249503
+          name: larp-custom-resolution-hdr-8c62275
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
