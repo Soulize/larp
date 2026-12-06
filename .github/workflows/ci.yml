@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: de28e79e0a31d2f64a169c5797a84dcec767dbe8
+          ref: 7c202eb7cea4db472351e22cc57b63a3332ac69c
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable

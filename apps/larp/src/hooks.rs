@@ -184,8 +184,16 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// legacy UI dimensions together on every settings copy. The title already
 /// lists its five console sizes; only other sizes replace its last mode.
 /// Verify the mode, scale and pool before starting title threads.
-pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<()> {
-    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for native output");
+/// Returns whether the profile was installed. Unknown builds keep their
+/// existing console modes; adding a mode requires the supported build.
+pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<bool> {
+    if hash != RETAIL_BUILD {
+        anyhow::ensure!(matches!(output, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)),
+            "unsupported build for native output");
+        tracing::warn!(hash, width = output.0, height = output.1,
+            "native output profile unavailable for this build; using the title's existing display modes");
+        return Ok(false);
+    }
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
@@ -237,12 +245,31 @@ pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u3
             larp_loader::patch(pool, &stock_pool, &new_pool)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::{SETTINGS_CAVE, settings_cave_bytes, ui_pool_bytes_for_layout};
+    use super::{SETTINGS_CAVE, native_output, settings_cave_bytes, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn unknown_builds_skip_native_output_for_existing_modes() {
+        for series_s in [false, true] {
+            // SAFETY: an unknown build using an existing mode returns before
+            // reading the image; a null base verifies that boundary.
+            let installed = unsafe { native_output("unknown", 0, series_s, (2560, 1440), (3840, 2160)) };
+            assert!(!installed.unwrap());
+        }
+    }
+
+    #[test]
+    fn unknown_builds_still_require_support_for_ultrawide_modes() {
+        for output in [(3440, 1440), (5120, 1440)] {
+            // SAFETY: an unsupported build is rejected before any image access.
+            let installed = unsafe { native_output("unknown", 0, false, output, (3840, 2160)) };
+            assert!(installed.is_err());
+        }
+    }
 
     #[test]
     fn settings_copy_reads_the_shared_hud_size() {

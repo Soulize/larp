@@ -7,6 +7,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_CUSTOM, DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
@@ -176,39 +177,93 @@ pub(crate) fn target_color_space(format: DXGI_FORMAT, plane_color_space: Option<
     }
 }
 
-/// A new swap chain's color space has not yet been applied. FP16 chains
-/// start in scRGB, so the cache must not assume an SDR initial state.
-pub(crate) fn new_swap_chain() -> DXGI_COLOR_SPACE_TYPE {
-    HDR_ACTIVE.store(false, Ordering::Relaxed);
-    DXGI_COLOR_SPACE_CUSTOM
+const FIRST_RETRY: Duration = Duration::from_millis(100);
+const MAX_RETRY: Duration = Duration::from_secs(1);
+
+/// The applied color space and retry schedule of one swap chain. A failed
+/// request leaves `applied` unchanged; only a successful DXGI call updates it.
+pub(crate) struct ColorSpaceState {
+    applied: DXGI_COLOR_SPACE_TYPE,
+    requested: DXGI_COLOR_SPACE_TYPE,
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+    warned: bool,
 }
 
-/// Reapply the color space after ResizeBuffers, including HDR-to-SDR changes.
-pub(crate) fn reset(color_space: &mut DXGI_COLOR_SPACE_TYPE) {
+impl ColorSpaceState {
+    fn new() -> Self {
+        Self {
+            applied: DXGI_COLOR_SPACE_CUSTOM,
+            requested: DXGI_COLOR_SPACE_CUSTOM,
+            retry_at: None,
+            retry_delay: FIRST_RETRY,
+            warned: false,
+        }
+    }
+
+    pub(crate) fn applied(&self) -> DXGI_COLOR_SPACE_TYPE {
+        self.applied
+    }
+
+    /// Check before draining generated frames as well as before calling
+    /// DXGI. A new target can be attempted immediately, including a target
+    /// that failed earlier but was replaced by another request meanwhile.
+    pub(crate) fn should_attempt(&mut self, wanted: DXGI_COLOR_SPACE_TYPE, now: Instant) -> bool {
+        if self.requested != wanted {
+            self.requested = wanted;
+            self.retry_at = None;
+            self.retry_delay = FIRST_RETRY;
+            self.warned = false;
+        }
+        self.applied != wanted && self.retry_at.is_none_or(|retry_at| now >= retry_at)
+    }
+
+    fn failed(&mut self, now: Instant) -> Duration {
+        let delay = self.retry_delay;
+        self.retry_at = Some(now + delay);
+        self.retry_delay = (delay * 2).min(MAX_RETRY);
+        delay
+    }
+
+    fn succeeded(&mut self, wanted: DXGI_COLOR_SPACE_TYPE) {
+        self.applied = wanted;
+        self.requested = wanted;
+        self.retry_at = None;
+        self.retry_delay = FIRST_RETRY;
+        self.warned = false;
+    }
+}
+
+/// A new swap chain's color space has not yet been applied. FP16 chains
+/// start in scRGB, so the cache must not assume an SDR initial state.
+pub(crate) fn new_swap_chain() -> ColorSpaceState {
+    HDR_ACTIVE.store(false, Ordering::Relaxed);
+    ColorSpaceState::new()
+}
+
+/// Reapply immediately after ResizeBuffers, including HDR-to-SDR changes.
+pub(crate) fn reset(color_space: &mut ColorSpaceState) {
     *color_space = new_swap_chain();
 }
 
-/// Apply the scene plane's color space before composition and frame generation.
-/// Cache only a successful change, so a failed SetColorSpace1 is retried at
-/// the next present without repeating the warning each frame.
+/// Attempt the scene plane's color space before composition and frame
+/// generation, after `should_attempt` permits the change. Failed requests
+/// retry after 100 ms, doubling up to one second, with one warning per target.
 pub(crate) fn show_color_space(
     swap_chain: &IDXGISwapChain3,
-    color_space: &mut DXGI_COLOR_SPACE_TYPE,
+    color_space: &mut ColorSpaceState,
     format: DXGI_FORMAT,
     plane_color_space: Option<u32>,
     frame: u64,
 ) {
     let wanted = target_color_space(format, plane_color_space);
-    if *color_space == wanted {
-        return;
-    }
     // SAFETY: the presenter's live swap chain.
     let support = unsafe { swap_chain.CheckColorSpaceSupport(wanted) }.unwrap_or(0);
     // SAFETY: the presenter's live swap chain and a valid DXGI color space.
     // DXGI reports whether this format/output combination supports it.
     match unsafe { swap_chain.SetColorSpace1(wanted) } {
         Ok(()) => {
-            *color_space = wanted;
+            color_space.succeeded(wanted);
             HDR_ACTIVE.store(
                 wanted == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
                     || wanted == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
@@ -224,8 +279,9 @@ pub(crate) fn show_color_space(
             );
         }
         Err(error) => {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
+            let delay = color_space.failed(Instant::now());
+            if !color_space.warned {
+                color_space.warned = true;
                 tracing::warn!(
                     %error,
                     color_space = wanted.0,
@@ -233,9 +289,70 @@ pub(crate) fn show_color_space(
                     ?plane_color_space,
                     support,
                     frame,
-                    "swap chain color space not set; retrying each present (said once)"
+                    retry_ms = delay.as_millis() as u64,
+                    "swap chain color space not set; retrying with backoff"
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_back_off_without_changing_the_applied_color_space() {
+        let mut state = ColorSpaceState::new();
+        state.succeeded(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        let wanted = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let mut now = Instant::now();
+        for milliseconds in [100, 200, 400, 800, 1000, 1000] {
+            assert!(state.should_attempt(wanted, now));
+            let delay = Duration::from_millis(milliseconds);
+            assert_eq!(state.failed(now), delay);
+            assert_eq!(state.applied(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            assert!(!state.should_attempt(wanted, now + delay - Duration::from_nanos(1)));
+            now += delay;
+        }
+        state.succeeded(wanted);
+        assert_eq!(state.applied(), wanted);
+        assert!(!state.should_attempt(wanted, now + MAX_RETRY));
+    }
+
+    #[test]
+    fn target_changes_and_resize_allow_an_immediate_attempt() {
+        let mut state = ColorSpaceState::new();
+        let sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let now = Instant::now();
+        state.succeeded(sdr);
+        assert!(state.should_attempt(pq, now));
+        state.failed(now);
+        assert!(!state.should_attempt(pq, now));
+        assert!(!state.should_attempt(sdr, now));
+        assert!(state.should_attempt(pq, now));
+        assert_eq!(state.failed(now), FIRST_RETRY);
+        assert!(state.should_attempt(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, now));
+        state.failed(now);
+        reset(&mut state);
+        assert_eq!(state.applied(), DXGI_COLOR_SPACE_CUSTOM);
+        assert!(state.should_attempt(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, now));
+        assert_eq!(state.failed(now), FIRST_RETRY);
+    }
+
+    #[test]
+    fn swap_chains_keep_independent_retry_schedules() {
+        let mut first = ColorSpaceState::new();
+        let mut second = ColorSpaceState::new();
+        let wanted = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let now = Instant::now();
+        assert!(first.should_attempt(wanted, now));
+        first.failed(now);
+        assert!(second.should_attempt(wanted, now));
+        second.succeeded(wanted);
+        assert!(!first.should_attempt(wanted, now));
+        assert_eq!(first.applied(), DXGI_COLOR_SPACE_CUSTOM);
+        assert_eq!(second.applied(), wanted);
     }
 }

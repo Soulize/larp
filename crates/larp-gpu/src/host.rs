@@ -12721,7 +12721,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
-    color_space: DXGI_COLOR_SPACE_TYPE,
+    color_space: crate::hdr::ColorSpaceState,
     copy: HostList,
     composer: Option<crate::planes::Composer>,
     hudless: crate::slfg::Hudless,
@@ -13365,15 +13365,18 @@ impl Host {
                 }
             }
         }
-        if p.color_space != DXGI_COLOR_SPACE_CUSTOM && p.color_space != desired_color_space {
-            // Generated pictures still waiting belong to the previous
-            // encoding. Finish their GPU work before changing the output.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+        if p.color_space.should_attempt(desired_color_space, std::time::Instant::now()) {
+            if p.color_space.applied() != DXGI_COLOR_SPACE_CUSTOM {
+                // Generated pictures still waiting belong to the previous
+                // encoding. Drain them only when a color-space attempt is due.
+                settle_now(WHY_SYNC);
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+            }
+            crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
         }
-        crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
-        if p.color_space != desired_color_space {
+        let color_space = p.color_space.applied();
+        if color_space != desired_color_space {
             return None;
         }
         // Frame generation shows the frame itself, behind the frames it
@@ -13399,7 +13402,7 @@ impl Host {
                 format,
                 scene.placement,
                 scene.color_space,
-                p.color_space,
+                color_space,
                 read_now || !copy_compatible,
                 hudless.clone(),
             )
@@ -13480,7 +13483,7 @@ impl Host {
                     placement: plane.4.placement,
                     color_space: plane.4.color_space,
                 }).collect();
-                let composed = composer.as_mut()?.record(self, list, &back, [width, height], format, p.color_space, base, &overlays);
+                let composed = composer.as_mut()?.record(self, list, &back, [width, height], format, color_space, base, &overlays);
                 if !composed {
                     copy.close();
                     return None;
@@ -13522,7 +13525,7 @@ impl Host {
                 };
                 crate::barriers::record_textures(list, &to_read);
                 let made = crate::planes::view(&bare.GetDesc()).and_then(|viewed| {
-                    hudless_output.record(self, list, [width, height], format, p.color_space, crate::planes::Plane {
+                    hudless_output.record(self, list, [width, height], format, color_space, crate::planes::Plane {
                         texture: bare,
                         format: viewed,
                         placement: scene.placement,
@@ -13564,7 +13567,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    let sl_ui = if p.color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    let sl_ui = if color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
                         && over.len() == 1
                         && (over[0].2, over[0].3) == (width, height)
                         && over[0].4.placement.is_whole(u64::from(over[0].2), over[0].3)
