@@ -8,7 +8,7 @@ $runtimeVersion = 'v1.1.12'
 $runtimeName = "larp-$runtimeVersion-windows-nvidia-FULL.zip"
 $runtimeUrl = "https://github.com/gamingwithhomie/larp/releases/download/$runtimeVersion/$runtimeName"
 $runtimeHash = '26EAB6AF6213767B671CA43051541E0BAD38EE9A826B1352A8AA4A9D1E2B02BD'
-$name = "larp-v$version-dualsense-hdr-windows-nvidia"
+$name = "oh-my-larp-v$version-windows-nvidia"
 
 $work = Join-Path $env:RUNNER_TEMP 'larp-dualsense-hdr-package'
 $dist = Join-Path $env:GITHUB_WORKSPACE 'dist'
@@ -64,7 +64,7 @@ if ($licenses.Count -gt 0) {
 Copy-Item -LiteralPath 'target/release/larp.exe' -Destination "$update/bin"
 Copy-Item -LiteralPath 'docs/environment-variables.md' -Destination "$update/environment-variables.md"
 $build = @"
-Larp v$version-dualsense-hdr (Windows NVIDIA)
+oh-my-larp v$version (Windows NVIDIA)
 Commit: $env:GITHUB_SHA
 Runtime base: $runtimeUrl
 SDL: $sdlUrl
