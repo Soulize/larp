@@ -210,6 +210,24 @@ impl ColorSpaceState {
         self.applied
     }
 
+    /// The last successful color space, or DXGI's default for a newly
+    /// created swap chain. Failed requests must not suppress presentation.
+    pub(crate) fn effective(&self, format: DXGI_FORMAT) -> DXGI_COLOR_SPACE_TYPE {
+        if self.applied != DXGI_COLOR_SPACE_CUSTOM {
+            self.applied
+        } else if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        } else {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        }
+    }
+
+    /// A failed initial request may already have presented in the default
+    /// color space, so later attempts must also drain pending presents.
+    pub(crate) fn has_attempted(&self) -> bool {
+        self.applied != DXGI_COLOR_SPACE_CUSTOM || self.retry_at.is_some()
+    }
+
     /// Check before draining generated frames as well as before calling
     /// DXGI. A new target can be attempted immediately, including a target
     /// that failed earlier but was replaced by another request meanwhile.
@@ -295,7 +313,8 @@ pub(crate) fn show_color_space(
                     support,
                     frame,
                     retry_ms = delay.as_millis() as u64,
-                    "swap chain color space not set; retrying with backoff"
+                    presenting_color_space = color_space.effective(format).0,
+                    "swap chain color space not set; presenting with fallback and retrying with backoff"
                 );
             }
         }
@@ -314,6 +333,27 @@ mod tests {
         for v in ["", "0", " 0 ", "10", "on"] {
             assert!(!asked_on(v));
         }
+    }
+
+    #[test]
+    fn failed_color_space_requests_keep_a_presentable_encoding() {
+        let mut state = ColorSpaceState::new();
+        let sdr = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let scrgb = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        let now = Instant::now();
+        assert!(!state.has_attempted());
+        assert!(state.should_attempt(pq, now));
+        state.failed(now);
+        assert!(state.has_attempted());
+        assert_eq!(state.effective(DXGI_FORMAT_R10G10B10A2_UNORM), sdr);
+        assert_eq!(state.effective(DXGI_FORMAT_R16G16B16A16_FLOAT), scrgb);
+        state.succeeded(pq);
+        assert!(state.should_attempt(sdr, now));
+        state.failed(now);
+        assert_eq!(state.effective(DXGI_FORMAT_R10G10B10A2_UNORM), pq);
+        reset(&mut state);
+        assert_eq!(state.effective(DXGI_FORMAT_R16G16B16A16_FLOAT), scrgb);
     }
 
     #[test]
