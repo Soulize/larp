@@ -56,6 +56,13 @@ pub(crate) fn presented() {
     PRESENTS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Additional swap-chain presents reported by Streamline.
+pub(crate) fn presented_more(count: u64) {
+    if count > 0 {
+        PRESENTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
 /// The frame line's figures of its last second, as f32 bits (NaN before
 /// the first): the card's busy share in percent (NaN too while it is not
 /// known), and the megabytes of title memory a frame copied.
@@ -309,17 +316,12 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let shown = if crate::slfg::live() {
-                let mult = crate::slfg::shown_per_frame();
-                (mult > 1 && n > 0).then(|| (f64::from(n) * 1000.0 / f64::from(sum)) * f64::from(mult))
-            } else {
-                let each = crate::dlssfg::generated_each();
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
+            let each = crate::dlssfg::generated_each().max(crate::slfg::generated_each());
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
+                _ => None,
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
@@ -430,5 +432,19 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presented_more_tracks_generated_swapchain_presents() {
+        let before = PRESENTS.load(Ordering::Relaxed);
+        presented_more(0);
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), before);
+        presented_more(2);
+        assert_eq!(PRESENTS.load(Ordering::Relaxed), before + 2);
     }
 }

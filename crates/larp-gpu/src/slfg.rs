@@ -1039,14 +1039,42 @@ unsafe extern "C" fn present_error(error: *const i32) {
     once!(warn, hresult = format_args!("{:#x}", code as u32), "Streamline: DLSS Frame Generation: a present failed");
 }
 
+fn extra_generated(num_frames_actually_presented: u32) -> u32 {
+    num_frames_actually_presented.saturating_sub(1)
+}
+
+fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) -> u32 {
+    let value = presented.map_or(1, |n| n.max(1));
+    fg_per.store(value, Relaxed);
+    extra_generated(value)
+}
+
+fn generated_each_from(is_live: bool, fg_per: &AtomicU32) -> u32 {
+    if !is_live {
+        return 0;
+    }
+    extra_generated(fg_per.load(Relaxed))
+}
+
+/// Generated frames Streamline actually presented per title frame on the
+/// last present (`0` when Streamline DLSS-G is not live or inactive).
+pub(crate) fn generated_each() -> u32 {
+    generated_each_from(live(), &FG_PER)
+}
+
 /// After the present: what DLSS-G says it showed.
 pub(crate) fn after_present() {
     if !live() {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else { return };
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
+        apply_after_present_state(&FG_PER, None);
+        return;
+    };
     let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     if !on {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
     let mut state = abi::DlssgState::default();
@@ -1054,10 +1082,12 @@ pub(crate) fn after_present() {
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
     if code != 0 {
+        apply_after_present_state(&FG_PER, None);
         return;
     }
-    FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
     SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    crate::overlay::perf::presented_more(u64::from(extra));
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -1079,6 +1109,7 @@ pub(crate) fn resizing() {
 /// Disable the proxy's interpolation during a generator handoff without
 /// consuming the current inputs needed by the newly selected backend.
 pub(crate) fn deactivate() {
+    FG_PER.store(1, Relaxed);
     crate::dlssfg::clear_streamline_history();
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1166,5 +1197,30 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn extra_generated_counts_only_frames_beyond_title_present() {
+        assert_eq!(extra_generated(0), 0);
+        assert_eq!(extra_generated(1), 0);
+        assert_eq!(extra_generated(2), 1);
+        assert_eq!(extra_generated(3), 2);
+        assert_eq!(extra_generated(4), 3);
+        assert_eq!(generated_each(), 0);
+    }
+
+    #[test]
+    fn generated_each_resets_after_failed_after_present_query() {
+        let fg_per = AtomicU32::new(1);
+        assert_eq!(generated_each_from(true, &fg_per), 0);
+
+        assert_eq!(apply_after_present_state(&fg_per, Some(3)), 2);
+        assert_eq!(fg_per.load(Relaxed), 3);
+        assert_eq!(generated_each_from(true, &fg_per), 2);
+        assert_eq!(generated_each_from(false, &fg_per), 0);
+
+        assert_eq!(apply_after_present_state(&fg_per, None), 0);
+        assert_eq!(fg_per.load(Relaxed), 1);
+        assert_eq!(generated_each_from(true, &fg_per), 0);
     }
 }
