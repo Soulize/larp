@@ -37,3 +37,11 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p larp
+
+      - name: Upload HDR test binary (7-day artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-custom-resolution-hdr-1249503
+          path: target/release/larp.exe
+          retention-days: 7
+          if-no-files-found: error
