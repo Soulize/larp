@@ -819,14 +819,13 @@ pub(crate) fn before_present(
     size: [u32; 2],
     hudless: Option<(ID3D12Resource, u32)>,
     ui_color: Option<(ID3D12Resource, u32)>,
-    allow_generation: bool,
 ) {
     if !live() {
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let wanted = if allow_generation && crate::dlssfg::asks_dlss() && crate::dlss::on() {
+    let wanted = if crate::dlssfg::asks_dlss() && crate::dlss::on() {
         crate::dlssfg::asked_count()
     } else {
         0

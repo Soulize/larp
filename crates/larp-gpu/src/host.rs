@@ -14324,9 +14324,8 @@ impl Host {
                 }
             }
         }
-        let had_output = p.color_space.has_attempted();
         if p.color_space.should_attempt(desired_color_space, std::time::Instant::now()) {
-            if had_output {
+            if p.color_space.applied() != DXGI_COLOR_SPACE_CUSTOM {
                 // Generated pictures still waiting belong to the previous
                 // encoding. Drain them only when a color-space attempt is due.
                 settle_now(WHY_SYNC);
@@ -14335,20 +14334,10 @@ impl Host {
             }
             crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
         }
-        let color_space = p.color_space.effective(format);
-        let color_space_ready = color_space == desired_color_space;
-        // Compose into the encoding DXGI currently uses. Preserve the source
-        // encoding even while the desired swap-chain color space is rejected.
-        let scene_color_space = if color_space_ready {
-            scene.color_space
-        } else {
-            scene.color_space.filter(|space| matches!(space, 0 | 1 | 12))
-                .or(Some(desired_color_space.0 as u32))
-        };
-        let whole = whole && (color_space_ready || viewed.is_none());
-        // Title menus and startup PSO compilation need the real frame with
-        // the progress panel, without interpolation or stale HUDless inputs.
-        let allow_generation = color_space_ready && !crate::pipeline::holding_input();
+        let color_space = p.color_space.applied();
+        if color_space != desired_color_space {
+            return None;
+        }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -14376,9 +14365,9 @@ impl Host {
                 [width, height],
                 format,
                 scene.placement,
-                scene_color_space,
+                scene.color_space,
                 color_space,
-                read_now || !copy_compatible || !allow_generation,
+                read_now || !copy_compatible,
                 hudless.clone(),
                 &bars,
             )
@@ -14457,7 +14446,7 @@ impl Host {
                     texture,
                     format: viewed?,
                     placement: scene.placement,
-                    color_space: scene_color_space,
+                    color_space: scene.color_space,
                 };
                 let overlays: Vec<_> = over.iter().map(|plane| crate::planes::Plane {
                     texture: &plane.0.texture,
@@ -14497,8 +14486,7 @@ impl Host {
             crate::barriers::record_textures(list, &unread);
             // Streamline's HUD-free tag uses the same dimensions, crop,
             // placement, exposure and encoding as the composed back buffer.
-            let sl_hudless = if streamline && allow_generation
-                && crate::dlssfg::asked_count() != 0 && (!over.is_empty() || hudless.is_some()) {
+            let sl_hudless = if streamline && (!over.is_empty() || hudless.is_some()) {
                 let separate = hudless.as_ref().filter(|_| over.is_empty())
                     .map(|capture| (&capture.texture, D3D12_RESOURCE_STATE_COPY_DEST));
                 let (bare, source_state) = separate.unwrap_or((texture, D3D12_RESOURCE_STATE_COMMON));
@@ -14514,7 +14502,7 @@ impl Host {
                         texture: bare,
                         format: viewed,
                         placement: scene.placement,
-                        color_space: scene_color_space,
+                        color_space: scene.color_space,
                     })
                 });
                 crate::barriers::record_textures(list, &from_read);
@@ -14563,8 +14551,7 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    let sl_ui = if allow_generation && crate::dlssfg::asked_count() != 0
-                        && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    let sl_ui = if color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
                         && over.len() == 1
                         && (over[0].2, over[0].3) == (width, height)
                         && over[0].4.placement.is_whole(u64::from(over[0].2), over[0].3)
@@ -14575,7 +14562,7 @@ impl Host {
                     } else {
                         None
                     };
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui, allow_generation);
+                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], sl_hudless, sl_ui);
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
                 if streamline {

@@ -70,9 +70,9 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && !crate::pipeline::holding_input()
+    !OFF.load(Ordering::Relaxed)
         && (crate::dlssfg::generated_each() != 0
-            || (crate::slfg::generated_each() != 0 && crate::dlssfg::asked_count() != 0
+            || (crate::slfg::live() && crate::dlssfg::asked_count() != 0
                 && crate::dlssfg::asks_dlss() && crate::dlss::on()))
 }
 
@@ -220,11 +220,6 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    // A target with undefined contents has no valid HUD-free picture.
-    // Never bracket a copy back to UNDEFINED, which discards its contents.
-    if layout == crate::barriers::LAYOUT_UNDEFINED {
-        return;
-    }
     let Some(copy) = hudless_texture(texture, id) else { return };
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.

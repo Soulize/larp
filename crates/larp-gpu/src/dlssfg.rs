@@ -2131,7 +2131,6 @@ pub(crate) fn present(
             .map_or(color_space.0, |space| space as i32),
     );
     let target = wanted();
-    let target = if crate::pipeline::holding_input() { (target.0, 0) } else { target };
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
         return false;
