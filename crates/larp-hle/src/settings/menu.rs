@@ -355,7 +355,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
         s.menu.held = held;
-        s.menu.dialog_release = Some(Instant::now() + DIALOG_RELEASE);
+        s.menu.dialog_release = Some(now + DIALOG_RELEASE);
         if s.menu.open {
             show(s);
         }
@@ -366,7 +366,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
     if let Some(until) = s.menu.dialog_release {
-        s.menu.dialog_release = release_step(until, now, held != 0 || pad_buttons != 0 || !raw_vks.is_empty());
+        let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
+        s.menu.dialog_release = release_step(until, now, dialog_held);
         // Whatever was down at the end counts as released: nothing fires from it.
         s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
         return true;
@@ -1458,5 +1459,66 @@ mod release_tests {
         assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
         // Up for the whole time: over.
         assert_eq!(release_step(until, until, false), None);
+    }
+}
+
+#[cfg(test)]
+mod swallow_tests {
+    use super::*;
+
+    #[test]
+    fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        // Closed via Esc (0x1B) or gamepad B (bit 0x8):
+        let sw = Swallow::start(BACK, 0x8, &[0x1B], t0);
+        assert!(sw.active(BACK, 0x8, &[0x1B], t1));
+        assert!(sw.active(0, 0x8, &[], t1));
+        assert!(sw.active(0, 0, &[0x1B], t1));
+        // Once closing inputs are released, unrelated movement keys, other
+        // buttons, or analog stick drift (which does not set pad_buttons)
+        // must not keep input blocked (#1254).
+        assert!(!sw.active(0, 0, &[b'W'], t1));
+        assert!(!sw.active(0, 0x4, &[], t1));
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_holds_controller_chord_until_both_buttons_release() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(20);
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        // Releasing View while Menu is still held keeps swallowing Menu so Pause does not leak.
+        assert!(sw.active(0, MENU, &[], t1));
+        // Once both buttons release, input resumes immediately.
+        assert!(!sw.active(0, 0, &[], t1));
+    }
+
+    #[test]
+    fn closing_swallow_keeps_slow_one_second_chord_swallowed_until_release_or_cap() {
+        const VIEW: u32 = 0x2;
+        const MENU: u32 = 0x1;
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, VIEW | MENU, &[], t0);
+        let at_1s = t0 + Duration::from_secs(1);
+        // Holding View+Menu for ~1 s (or releasing Menu first while View is
+        // still held) must remain swallowed so View does not leak and open the
+        // world map right after closing F10.
+        assert!(sw.active(TOGGLE, VIEW | MENU, &[], at_1s));
+        assert!(sw.active(0, VIEW, &[], at_1s));
+        // Releasing the chord resumes title input immediately.
+        assert!(!sw.active(0, 0, &[], at_1s + Duration::from_millis(50)));
+        // If the chord stays held through the 2 s safety cap, input resumes at the cap.
+        assert!(!sw.active(TOGGLE, VIEW | MENU, &[], t0 + SWALLOW_MAX));
+    }
+
+    #[test]
+    fn closing_swallow_expires_at_deadline_even_if_key_stays_stuck() {
+        let t0 = Instant::now();
+        let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
+        assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
+        assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
     }
 }
