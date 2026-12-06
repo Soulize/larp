@@ -1,5 +1,9 @@
 //! PresentX planes composed into the window's back buffer.
 //!
+//! The HDR scene is selected as the base by `queue::base_plane`, including
+//! when the title submits its SDR interface first. The remaining planes
+//! are composed over the scene in their submission order.
+//!
 //! Source rectangles, destination placement and HDR linear-light composition
 //! follow Darner's `compose.rs` (8758f2b32103ee0ffb894b66861fc922b7794788,
 //! GPL-3.0-or-later). SDR interface colours are un-premultiplied before their

@@ -16,6 +16,10 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Non-system `winmm.dll` proxy loaded beside `larp.exe` by [`load_winmm`].
+static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 
 #[cfg(windows)]
 fn load_library(path: &Path) -> Result<(), u32> {
@@ -168,7 +172,9 @@ pub fn load_mfg() {
     let searched = mfg_candidates();
     let dll = searched.iter().find(|p| p.is_file()).cloned();
     let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
+    let beside_proxy = (!explicit_dll).then(|| WINMM_PROXY.get().cloned()).flatten();
     if dll.is_none()
+        && beside_proxy.is_none()
         && !explicit_dll
         && matches!(larp_hle::mfg::arch(), larp_hle::mfg::Arch::Ada | larp_hle::mfg::Arch::Blackwell)
     {
@@ -179,7 +185,8 @@ pub fn load_mfg() {
     }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
-    let choice = fg_choice(true, backend_named, streamline.is_ok(), dll.is_some());
+    let has_proxy = dll.is_some() || beside_proxy.is_some();
+    let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
     if choice.streamline
         && let Ok(dir) = &streamline
     {
@@ -192,7 +199,17 @@ pub fn load_mfg() {
     if let Some(missing) = choice.warn {
         tracing::warn!("{}", fg_warning(missing, streamline.as_ref().err(), &searched));
     }
-    let Some(dll) = dll else { return };
+    let Some(dll) = dll else {
+        if let Some(proxy) = beside_proxy {
+            larp_hle::mfg::set_external_loaded(true);
+            tracing::info!(
+                path = %proxy.display(),
+                "MFG Unlocker active via winmm.dll proxy already loaded beside larp.exe (Backspace opens its menu)"
+            );
+            eprintln!("MFG Unlocker active ({}). Backspace opens its menu.", proxy.display());
+        }
+        return;
+    };
     match load_library(&dll) {
         Ok(()) => {
             larp_hle::mfg::set_external_loaded(true);
@@ -319,11 +336,19 @@ fn load_winmm(host_name: Option<&str>) {
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
     let system = String::from_utf16_lossy(&system[..n as usize]).to_ascii_lowercase();
     let is_system = path.to_ascii_lowercase().starts_with(&system);
+    if !is_system {
+        let _ = WINMM_PROXY.set(PathBuf::from(&path));
+    }
     let kind = if is_system { "Windows' own" } else { "proxy beside larp" };
     let when = if already { "already loaded at startup" } else { "loaded now" };
     let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
     tracing::info!(path = %path, kind, when, host = %host, "winmm.dll");
     println!("mods           winmm.dll: {path} ({kind}, {when}); program {host} while it loaded");
+    if !is_system && !mfg_asked() {
+        tracing::info!(
+            "if this winmm.dll is MFG Unlocker, enable F10 -> Start -> MFG Unlocker (or LARP_MFG_UNLOCKER=1) and place Streamline DLLs in bin\\streamline\\"
+        );
+    }
     if is_system && beside.is_some() {
         tracing::warn!("a winmm.dll beside larp.exe exists, but Windows' own is the one loaded");
         println!("mods           winmm.dll beside larp.exe NOT in use: Windows' own was loaded first");

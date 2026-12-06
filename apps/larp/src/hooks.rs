@@ -184,11 +184,11 @@ fn ui_pool_load_stub(address: usize) -> Vec<u8> {
 /// legacy UI dimensions together on every settings copy. The title already
 /// lists its five console sizes; only other sizes replace its last mode.
 /// Verify the mode, scale and pool before starting title threads.
-/// Returns whether the profile was installed. Unknown builds keep their
-/// existing console modes; adding a mode requires the supported build.
+/// Returns whether the profile was installed. On unknown builds, preserve
+/// the upstream fallback except for the two native ultrawide modes.
 pub unsafe fn native_output(hash: &str, base: usize, series_s: bool, output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<bool> {
     if hash != RETAIL_BUILD {
-        anyhow::ensure!(matches!(output, (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)),
+        anyhow::ensure!(!matches!(output, (3440, 1440) | (5120, 1440)),
             "unsupported build for native output");
         tracing::warn!(hash, width = output.0, height = output.1,
             "native output profile unavailable for this build; using the title's existing display modes");
@@ -253,12 +253,14 @@ mod ui_pool_tests {
     use super::{SETTINGS_CAVE, native_output, settings_cave_bytes, ui_pool_bytes_for_layout};
 
     #[test]
-    fn unknown_builds_skip_native_output_for_existing_modes() {
+    fn unknown_builds_skip_native_output_for_non_native_ultrawide_modes() {
         for series_s in [false, true] {
-            // SAFETY: an unknown build using an existing mode returns before
-            // reading the image; a null base verifies that boundary.
-            let installed = unsafe { native_output("unknown", 0, series_s, (2560, 1440), (3840, 2160)) };
-            assert!(!installed.unwrap());
+            for output in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (1600, 900)] {
+                // SAFETY: the fallback returns before reading the image;
+                // a null base verifies that boundary.
+                let installed = unsafe { native_output("unknown", 0, series_s, output, (3840, 2160)) };
+                assert!(!installed.unwrap());
+            }
         }
     }
 
