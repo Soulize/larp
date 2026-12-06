@@ -744,20 +744,57 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
 
 /// A present's plane as the title fills it (`frame_submit_thread_main`,
 /// 72 bytes each): frame token, the plane's resources, then the part of
-/// each that is shown and where on the screen (the title gives the whole
-/// of one resource over the whole screen, `crate::planes`) and its colour
-/// space.
+/// each that is shown, where on the screen, and its colour space.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
-    _source: *const u8,
-    _placement: *const u8,
-    _colour_space: u32,
+    source: *const u8,
+    placement: *const u8,
+    colour_space: u32,
     _rest: [u32; 7],
 }
 const _: () = assert!(std::mem::size_of::<Plane>() == 72);
+
+/// Copies a retail PresentX plane and its first resource while the title's
+/// parameters are live. The metadata travels with that resource through
+/// both normal presentation and frame generation.
+fn present_plane(parameters: *const Plane, index: usize) -> Option<(This, crate::host::PresentPlane)> {
+    if parameters.is_null() {
+        return None;
+    }
+    let mut bytes = [0; std::mem::size_of::<Plane>()];
+    if !crate::host::read_into(parameters.wrapping_add(index).cast(), &mut bytes) {
+        return None;
+    }
+    // SAFETY: copied bytes of the 72-byte retail PresentX description.
+    let plane = unsafe { bytes.as_ptr().cast::<Plane>().read_unaligned() };
+    let mut pointer = [0; std::mem::size_of::<This>()];
+    if plane.count == 0 || !crate::host::read_into(plane.resources.cast(), &mut pointer) {
+        return None;
+    }
+    let resource = usize::from_ne_bytes(pointer) as This;
+    let texture = crate::resource::host_copy(resource)?;
+    // SAFETY: the host copy owns this live D3D12 resource.
+    let desc = unsafe { texture.texture.GetDesc() };
+    let mut placement = crate::planes::Placement::WHOLE;
+    let mut rect = [0; 16];
+    if !plane.source.is_null() && crate::host::read_into(plane.source, &mut rect) {
+        let [l, t, r, b] = std::array::from_fn(|i| i32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+        if 0 <= l && l < r && r as u64 <= desc.Width && 0 <= t && t < b && b as u32 <= desc.Height {
+            placement.source = Some([l, t, r, b]);
+        }
+    }
+    if !plane.placement.is_null() && crate::host::read_into(plane.placement, &mut rect) {
+        let values @ [l, t, r, b] = std::array::from_fn(|i| f32::from_ne_bytes(rect[i * 4..i * 4 + 4].try_into().unwrap()));
+        if values.iter().all(|v| (0.0..=1.0).contains(v)) && l < r && t < b {
+            placement.dest = Some(values);
+        }
+    }
+    Some((resource, crate::host::PresentPlane { texture, placement, color_space: Some(plane.colour_space) }))
+}
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -964,12 +1001,9 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the planes' first resources in our window, the later planes laid
-/// over the first (`crate::planes`).
-///
-/// shortcut: every plane whole over the whole window, whatever part and
-/// placement its parameters give; the sources expected in the common
-/// state.
+/// Shows the planes' first resources with their source rectangles,
+/// placement and colour spaces. In HDR the title passes its SDR interface
+/// before its HDR scene; the scene is selected as the base plane.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -1037,38 +1071,36 @@ extern "system" fn present(
     if crate::capture::listed(frame) {
         crate::capture::dump_targets(frame);
     }
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
-        && let Some(host) = crate::host::host()
-    {
+    let mut submitted: Vec<_> = (0..planes as usize)
+        .filter_map(|index| present_plane(plane_parameters, index))
+        .collect();
+    if !submitted.is_empty() && let Some(host) = crate::host::host() {
+        let scene_index = submitted.iter().position(|(_, plane)| matches!(plane.color_space, Some(12 | 1))).unwrap_or(0);
+        static LAST_SPACES: std::sync::Mutex<Vec<Option<u32>>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut last = LAST_SPACES.lock().unwrap_or_else(|e| e.into_inner());
+            if !last.iter().copied().eq(submitted.iter().map(|(_, plane)| plane.color_space)) {
+                let spaces: Vec<_> = submitted.iter().map(|(_, plane)| plane.color_space).collect();
+                tracing::info!(?spaces, scene_index, "present: title plane colour spaces and scene order");
+                *last = spaces;
+            }
+        }
+        let (resource, scene) = submitted.remove(scene_index);
         #[cfg(feature = "diagnostics")]
         if crate::capture::listed(frame) {
-            tracing::debug!(frame, resource = ?resource, layouts = ?texture.layouts(), "present: a captured frame's picture");
+            tracing::debug!(frame, resource = ?resource, layouts = ?scene.texture.layouts(), "present: a captured frame's picture");
         }
-        // The planes after the first, each by its first resource.
-        let over: Vec<_> = (1..planes as usize)
-            // SAFETY: the title passes `planes` plane descriptions; each
-            // lists `count` resources.
-            .filter_map(|i| unsafe {
-                let plane = &*plane_parameters.add(i);
-                (plane.count > 0 && !plane.resources.is_null())
-                    .then(|| crate::resource::host_copy(*plane.resources))
-                    .flatten()
-            })
+        let over: Vec<_> = submitted.into_iter()
+            .filter(|(_, plane)| !std::sync::Arc::ptr_eq(&scene.texture, &plane.texture))
+            .map(|(_, plane)| plane)
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(&scene, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let _ = (shown, resource);
     }
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
