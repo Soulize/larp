@@ -1,70 +1,19 @@
-name: Audit integrated pull requests
+name: Cancel superseded release build
 on:
   push:
     branches: [integration/v1.2.0-4]
 permissions:
+  actions: write
   contents: read
 jobs:
-  audit:
+  cancel:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Compare each original PR against integration
-        shell: bash
+      - name: Cancel obsolete run
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -eu
-          git fetch --no-tags --no-recurse-submodules https://github.com/larpcity/larp.git main:refs/remotes/audit/main
-          for id in 521 543 731 840 590 716 1090 1353 667 1315 1329 1344 1277 1380 710 1418 1434 1436 1439 1403 1416 1421 1413 1425 1450 1017 1309 1446 1447 1448 1142 1146; do
-            git fetch --no-tags --no-recurse-submodules https://github.com/larpcity/larp.git "refs/pull/$id/head:refs/remotes/audit/pr-$id" >/dev/null 2>&1 || echo "PR $id unavailable"
-          done
-          python3 - <<'PY'
-          import re, subprocess
-          def git(*a):
-              return subprocess.check_output(["git",*a],text=True,errors="replace")
-          target="e19f95eac92eb3b83cae381be462f62b36b7ca77"
-          merged={840:"7bcc8754a036ee77f9837d476a8b91ac4dbabaf3",1090:"cedb20e1d94d47f1afaac0f2b32103e6fc4f7538",1329:"95df3387d7b3ff3c98329baa2d278433270ea07f",1277:"8a945e6bebaf2657c68ea26baefc7142af3685df",1380:"0152f152885bdbde1640600c52ccb25378641599",1434:"ed3d31d0a9971c0b06fc901f6d09ece6ad990ab6",1436:"e108d24787e4010a8d94029b39a600fe348ec87e",1447:"796e04226d1e19f2dae61630207ce60cc0eabc3f",1146:"0271a2a76b244bcfa385109c499373a5ccdaa9a7"}
-          ids=[521,543,731,840,590,716,1090,1353,667,1315,1329,1344,1277,1380,710,1418,1434,1436,1439,1403,1416,1421,1413,1425,1450,1017,1309,1446,1447,1448,1142,1146]
-          def norm(s):
-              return re.sub(r"\s+","",s)
-          def significant(s):
-              v=s.strip()
-              return len(v)>9 and not v.startswith(("//","/*","* ","#[")) and not v in ("return;","return None;","return true;","return false;")
-          for n in ids:
-              print(f"\n===== PR {n} =====",flush=True)
-              head=f"refs/remotes/audit/pr-{n}"
-              try:
-                  print("HEAD",git("rev-parse",head).strip())
-                  if n in merged:
-                      head=merged[n]
-                      base=head+"^1"
-                  else:
-                      base=git("merge-base","refs/remotes/audit/main",head).strip()
-                  paths=git("diff","--name-only",base,head).splitlines()
-                  for p in paths:
-                      try:
-                          cur=git("show",target+":"+p)
-                      except subprocess.CalledProcessError:
-                          print("MISSING FILE",p);continue
-                      try:
-                          new=git("show",head+":"+p)
-                          if cur==new:
-                              print("EXACT",p);continue
-                      except subprocess.CalledProcessError:
-                          print("REMOVED UPSTREAM",p);continue
-                      lines={norm(l) for l in cur.splitlines()}
-                      diff=git("diff","--no-ext-diff","--unified=0",base,head,"--",p)
-                      add=[l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
-                      meaningful=[l for l in add if significant(l)]
-                      missing=[l.strip() for l in meaningful if norm(l) not in lines]
-                      print(f"FILE {p} matched={len(meaningful)-len(missing)}/{len(meaningful)}")
-                      if missing:
-                          uniq=list(dict.fromkeys(missing))
-                          for l in uniq[:70]:
-                              print("  MISS",l[:220])
-                          if len(uniq)>70: print(f"  ... {len(uniq)-70} more")
-              except subprocess.CalledProcessError as e:
-                  print("UNAVAILABLE",n,str(e))
-          PY
+          status=$(gh run view 47737124287 --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+          if [ "$status" != completed ]; then
+            gh run cancel 47737124287 --repo "$GITHUB_REPOSITORY"
+          fi
