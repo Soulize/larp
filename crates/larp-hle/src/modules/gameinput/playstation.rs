@@ -1674,7 +1674,7 @@ mod host {
                         tracing::info!(pad = kind.name(), bluetooth, "a PlayStation pad rumble report did not go out; will retry");
                     }
                     sent_triggers = possible_triggers(sent_triggers, wanted_triggers);
-                    retry_after = Some(Instant::now() + Duration::from_millis(u64::from(WRITE_MS)));
+                    retry_after = Some(Instant::now() + Duration::from_millis(500));
                 }
             }
             if RELEASING.load(Ordering::Acquire) {
