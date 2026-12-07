@@ -9430,6 +9430,14 @@ impl Host {
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
+    /// FG reads copies written by title compute lists. Order the graphics
+    /// queue behind the compute submissions already signalled, as in #2029.
+    /// The leases prevent later writes from racing those reads.
+    pub(crate) fn order_frame_generation(&self) {
+        let compute = self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire);
+        self.order(crate::queues::GRAPHICS, compute, crate::queues::WHY_SHARED);
+    }
+
     /// Host queue `queue` runs nothing sent to it from here on before the
     /// other queue has run what is signalled on its fence up to `value` (a
     /// value signalled already): a wait on the queue, unless it was told
@@ -9915,7 +9923,7 @@ impl Host {
     /// Sends a closed, layer-owned present list without title copy-back,
     /// pipeline preparation or range tracking. Its caller retains the list
     /// and source resources until the flight's submission number finishes.
-    fn execute_own(&self, list: &HostList, textures: &[usize], present: impl FnOnce()) -> u64 {
+    fn execute_own(&self, list: &HostList, textures: &[usize], order_fg: bool, prepare: impl FnOnce()) -> u64 {
         late_threads();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
@@ -9953,13 +9961,16 @@ impl Host {
             self.behind_copies(queue);
             self.enqueue_lists(queue, &[list.list.cast().ok()]);
         });
-        // Streamline's D3D12 mode orders DLSS-G reads on the presenting
-        // queue. One signal after the copy and optional proxy Present covers
-        // both; keep the submission lock until the flight is published so
-        // compute writes cannot pass the resource reads.
-        present();
+        // Only the copy list belongs to this flight. Streamline owns its
+        // tagged inputs through its input-processing completion fence.
         let fence = self.signal(&mut submitted, queue)
             .unwrap_or_else(|e| fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")));
+        if order_fg {
+            self.order_frame_generation();
+        }
+        // Select/tag the submitted frame while submission order is stable.
+        // The potentially blocking proxy Present runs after this lock drops.
+        prepare();
         self.card_sent(queue);
         let layers = crate::cardzones::layers_sent(1, queue);
         let sent_at = crate::cardzones::sent_at();
@@ -9991,20 +10002,29 @@ impl Host {
         number
     }
 
-    /// The synchronous path has no flight slot. Wait behind Present before
-    /// its fixed list and HUDless resources can be reused.
-    fn present_streamline_sync<R>(&self, present: impl FnOnce() -> R) -> R {
+    /// Conservative fallback when the SDK cannot expose its input fence.
+    /// D3D12's default Streamline mode orders the presenting queue after
+    /// DLSS-G; a signal here therefore covers the just-issued Present.
+    pub(crate) fn streamline_completion_fence(&self) -> (ID3D12Fence, u64) {
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let result = present();
         let queue = crate::queues::GRAPHICS;
-        let waited = self.signal(&mut submitted, queue).and_then(|value| unsafe {
-            self.fences[queue].SetEventOnCompletion(value, self.event)
-        });
-        if let Err(error) = waited {
-            fail(format_args!("Streamline synchronous present completion could not be signalled ({error})"));
+        let value = self.signal(&mut submitted, queue)
+            .unwrap_or_else(|error| fail(format_args!("Streamline present completion could not be signalled ({error})")));
+        (self.fences[queue].clone(), value)
+    }
+
+    /// Resize/teardown must drain Present itself, separately from the copy
+    /// flight. A null event makes SetEventOnCompletion wait on this thread,
+    /// without keeping the submission lock or sharing its wait event.
+    pub(crate) fn drain_streamline_present(&self) {
+        let (fence, value) = self.streamline_completion_fence();
+        if let Err(error) = unsafe { fence.SetEventOnCompletion(value, HANDLE::default()) } {
+            fail(format_args!("Streamline presenting queue could not be drained ({error})"));
         }
-        wait_card(self.event, "Streamline synchronous present");
-        result
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed == u64::MAX || completed < value {
+            fail(format_args!("Streamline presenting queue did not reach its completion fence"));
+        }
     }
 
     /// Waits until the thread that lands flights ([`relay_worker`]) has
@@ -14795,7 +14815,7 @@ impl Host {
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            crate::slfg::resizing(self);
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -14815,7 +14835,7 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            crate::slfg::resizing();
+            crate::slfg::resizing(self);
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14856,7 +14876,7 @@ impl Host {
                 // encoding. Drain them only when a color-space attempt is due.
                 settle_now(WHY_SYNC);
                 crate::dlssfg::before_resize();
-                crate::slfg::resizing();
+                crate::slfg::resizing(self);
             }
             crate::hdr::show_color_space(&p.swap_chain, &mut p.color_space, format, scene.color_space, frame);
         }
@@ -14891,15 +14911,13 @@ impl Host {
         } else {
             desc
         };
-        // The late path submits, tags and presents under the submission
-        // lock, preventing other host work from overwriting the tagged scene.
-        let reuse_hudless = want_hudless && late() && !read_now
-            && crate::planes::hudless_matches_output(
-                &bare_desc, [width, height], format, scene.placement,
-                scene.color_space, color_space, crate::planes::exposure_ev(),
-                crate::planes::aspect_viewport([width, height]).is_some(),
-            )
-            && (separate.is_some() || crate::barriers::uniform_d3d12_state(shown).is_some());
+        // A matching capture already owns a lease. Title-owned scene/UI
+        // planes instead need a private copy before releasing submission order.
+        let reuse_hudless = want_hudless && crate::planes::hudless_matches_output(
+            &bare_desc, [width, height], format, scene.placement,
+            scene.color_space, color_space, crate::planes::exposure_ev(),
+            crate::planes::aspect_viewport([width, height]).is_some(),
+        );
         let now = now_ms();
         let (available, air) = p.collect_completed(now, [width, height], format, keep_hudless);
         if !streamline
@@ -15044,16 +15062,11 @@ impl Host {
             // Streamline's HUD-free tag uses the same dimensions, crop,
             // placement, exposure and encoding as the composed back buffer.
             let mut sl_hudless = if reuse_hudless {
-                let source_state = if let Some(capture) = separate {
-                    // Retain the capture's ring lease until DLSS-G consumes it.
-                    copy.hold(Box::new(capture.clone()));
-                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32
+                if let Some(capture) = separate {
+                    Some(crate::slfg::TaggedTexture::capture(capture.clone()))
                 } else {
-                    // Read the title-owned texture's actual state once the
-                    // submission lock is held immediately before tagging.
-                    D3D12_RESOURCE_STATE_COMMON.0 as u32
-                };
-                Some((bare.clone(), source_state))
+                    hudless_output.snapshot(list, shown, false)
+                }
             } else if want_hudless {
                 let source_state = D3D12_RESOURCE_STATE_COPY_DEST;
                 let (to_read, from_read) = if separate.is_none() {
@@ -15076,7 +15089,17 @@ impl Host {
                     list.ResourceBarrier(&[transition(bare, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, source_state)]);
                     copy.hold(Box::new(capture.clone()));
                 }
-                made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
+                made
+            } else {
+                None
+            };
+            let mut sl_ui = if keep_hudless && color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                && over.len() == 1
+                && (over[0].2, over[0].3) == (width, height)
+                && over[0].4.placement.is_whole(u64::from(over[0].2), over[0].3)
+                && crate::planes::aspect_viewport([width, height]).is_none()
+            {
+                hudless_output.snapshot(list, over[0].0, true)
             } else {
                 None
             };
@@ -15086,63 +15109,40 @@ impl Host {
             crate::cardzones::layer_close(list);
             copy.close();
             let swap_chain = &p.swap_chain;
-            let mut call_present = || {
-                let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
+            let mut prepare = || {
                 if streamline {
-                    let sl_ui = if color_space == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-                        && over.len() == 1
-                        && (over[0].2, over[0].3) == (width, height)
-                        && over[0].4.placement.is_whole(u64::from(over[0].2), over[0].3)
-                        && crate::planes::aspect_viewport([width, height]).is_none()
-                    {
-                        crate::barriers::uniform_d3d12_state(over[0].0)
-                            .map(|state| (over[0].0.texture.clone(), state))
-                    } else {
-                        None
-                    };
-                    // Read the actual rest state under the submission lock,
-                    // immediately before tagging the original scene.
-                    let hudless = sl_hudless.take().and_then(|(texture, state)| {
-                        if reuse_hudless && separate.is_none() {
-                            crate::barriers::uniform_d3d12_state(shown).map(|state| (texture, state))
-                        } else {
-                            Some((texture, state))
-                        }
-                    });
-                    if reuse_hudless && hudless.is_some() {
+                    if reuse_hudless && sl_hudless.is_some() {
                         static REUSED: std::sync::Once = std::sync::Once::new();
                         REUSED.call_once(|| {
                             tracing::info!(width, height, format = format.0, captured = separate.is_some(),
-                                "Streamline: reusing the HUD-free input without a composition target");
+                                "Streamline: matching HUD-free input without recomposition");
                         });
                     }
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless, sl_ui);
+                    crate::slfg::before_present(
+                        crate::reflex::presenting(), [width, height],
+                        sl_hudless.take(), sl_ui.take(),
+                    );
                 }
-                let result = swap_chain.Present(0, present_flags());
-                (result, called.elapsed())
             };
-            let mut call = None;
             let flown = match slot {
                 Some(i) => {
-                    let before_signal = || {
-                        if streamline {
-                            call = Some(call_present());
-                        }
-                    };
                     let flown = if over.is_empty() {
-                        self.execute_own(copy, &[std::ptr::from_ref(shown) as usize], before_signal)
+                        self.execute_own(copy, &[std::ptr::from_ref(shown) as usize], keep_hudless, &mut prepare)
                     } else {
                         let mut textures = Vec::with_capacity(1 + over.len());
                         textures.push(std::ptr::from_ref(shown) as usize);
                         textures.extend(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                        self.execute_own(copy, &textures, before_signal)
+                        self.execute_own(copy, &textures, keep_hudless, &mut prepare)
                     };
                     p.ahead[i].flown = flown;
                     flown
                 }
                 None => {
                     self.execute(&[copy]);
+                    if keep_hudless {
+                        self.order_frame_generation();
+                    }
+                    prepare();
                     0
                 }
             };
@@ -15154,18 +15154,17 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let (result, call) = call.unwrap_or_else(|| {
-                if streamline {
-                    self.present_streamline_sync(call_present)
-                } else {
-                    call_present()
-                }
-            });
-            // Frame counters and the plugin's status query need neither
-            // the submission lock nor the completion signal.
+            // The copy and input tags are complete on the CPU. No global
+            // submission lock is held while the proxy paces/interpolates.
+            let (result, call) = {
+                let _zone = larp_tracy::zone!("swap chain Present");
+                let called = std::time::Instant::now();
+                let result = swap_chain.Present(0, present_flags());
+                (result, called.elapsed())
+            };
             presented(result);
             if streamline {
-                crate::slfg::after_present();
+                crate::slfg::after_present(self, result.is_ok());
             }
             if flown != 0 {
                 present_ahead(flown, air, call);
