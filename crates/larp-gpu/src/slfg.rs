@@ -738,6 +738,15 @@ pub(crate) struct Hudless {
 }
 
 impl Hudless {
+    /// Called only after this slot's presentation-queue work completes.
+    pub(crate) fn trim_completed(&mut self, size: [u32; 2], format: DXGI_FORMAT, keep_output: bool) {
+        if !keep_output || self.output.as_ref().is_some_and(|(s, f, _)| (*s, *f) != (size, format)) {
+            *self = Self::default();
+        } else if let Some(composer) = self.composer.as_mut() {
+            composer.trim_completed(size, 0);
+        }
+    }
+
     /// Apply the scene's crop, placement, exposure and color space exactly
     /// as in the presented picture. The caller supplies a pixel-readable
     /// source and submits this list before tagging the result for Streamline.
@@ -879,12 +888,21 @@ pub(crate) fn before_present(
                 size,
             ));
         }
-        let tags: Vec<abi::ResourceTag> = resources
+        let mut tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
             .map(|(r, kind, ext)| {
                 abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*ext))
             })
             .collect();
+        // Release optional tags explicitly when this frame lacks an input.
+        if !has_hudless {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
+        if !has_ui {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA,
+                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -932,7 +950,9 @@ pub(crate) fn before_present(
         crate::dlssfg::clear_streamline_history();
     }
     if let Some(f) = inputs {
-        state.kept.push(Box::new((f.keep, hudless, ui_color)));
+        // The presenter retains HUDless resources and capture-ring leases
+        // until the graphics fence signalled behind Streamline's Present.
+        state.kept.push(Box::new((f.keep, ui_color)));
         while state.kept.len() > 4 {
             state.kept.remove(0);
         }

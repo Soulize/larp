@@ -1142,6 +1142,7 @@ struct OwnList {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     sent: u64,
+    last_used_ms: u64,
     composer: Option<crate::planes::Composer>,
 }
 
@@ -1391,6 +1392,21 @@ impl Presenting {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
+        let now = crate::host::now_ms();
+        let size = self.window.0;
+        let overlays = self.overlay_metadata.len();
+        self.lists.retain_mut(|slot| {
+            if slot.sent > finished {
+                return true;
+            }
+            if crate::planes::idle_slot(slot.sent, finished, slot.last_used_ms, now) {
+                return false;
+            }
+            if let Some(composer) = slot.composer.as_mut() {
+                composer.trim_completed(size, overlays);
+            }
+            true
+        });
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1401,7 +1417,7 @@ impl Presenting {
                         let list: ID3D12GraphicsCommandList =
                             host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                         list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0, composer: None })
+                        Ok(OwnList { allocator, list, sent: 0, last_used_ms: now, composer: None })
                     })()
                 };
                 match made {
@@ -1417,6 +1433,7 @@ impl Presenting {
             }
         };
         let own = &mut self.lists[index];
+        own.last_used_ms = now;
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {
@@ -2621,6 +2638,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.lists.clear();
 }
 
 /// Whether the steps between shown pictures start when the card has made
