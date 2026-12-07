@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -51,6 +51,9 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// into a presented texture is kept for the present ([`take_bars`]),
 /// which repaints them on the frames generated from it.
 pub(crate) const HERO_COMPOSITE: [&str; 2] = ["7affbd5bbaa830f3", "7c649c422f6208e4"];
+
+/// Captures remain readable between uses, including on Streamline's queue.
+pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
@@ -234,10 +237,14 @@ pub(crate) fn before_target_draw(
     // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy.texture, texture) };
+    // SAFETY: an open list; the source is in a copy-source layout in it.
+    // Our leased texture has no outstanding consumer; same size, one level,
+    // formats of one family. Restore a read state before another queue uses it.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy.texture, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy.texture);
     list.hold(Box::new(copy.clone()));
@@ -429,7 +436,7 @@ fn hudless_texture(target: &ID3D12Resource) -> Option<Capture> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let texture = crate::dlssfg::texture(&ours, REST)?;
         slots.push(HudlessSlot { texture, lease: Weak::new(), last_used_ms: now });
         slots.len() - 1
     } else {

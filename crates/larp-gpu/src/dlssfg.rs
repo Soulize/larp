@@ -2442,15 +2442,8 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
+                // The HUD-free capture stays in its shader-read rest state
+                // until this generation releases its ring lease.
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2597,13 +2590,6 @@ pub(crate) fn present(
                     .map(|g| transition(g, generated_from, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
@@ -2737,6 +2723,36 @@ pub(crate) fn before_resize() {
     p.earlier = None;
     p.wait();
     p.lists.clear();
+}
+
+/// The swap chain is being replaced or its window destroyed. Stop the
+/// pacer and release its swap-chain reference before another flip chain
+/// is created for the same window.
+pub(crate) fn before_destroy() {
+    reset_dlss_max_cap();
+    let mut presenting = held(&PRESENTING);
+    if let Some(mut p) = presenting.take() {
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        p.anchor = None;
+        // A null event waits here without polling. Destruction must wait
+        // for every reader before releasing the old swap chain and inputs.
+        // SAFETY: our fence and the last value already signalled on its queue.
+        if let Err(error) = unsafe {
+            p.fence.SetEventOnCompletion(p.sent, windows::Win32::Foundation::HANDLE::default())
+        } {
+            crate::host::fail(format_args!("frame generation could not drain before its swap chain was destroyed ({error})"));
+        }
+        // SAFETY: our fence, signalled after every generation and show list.
+        let finished = unsafe { p.fence.GetCompletedValue() };
+        if finished == u64::MAX || finished < p.sent {
+            crate::host::fail(format_args!("frame generation did not finish before its swap chain was destroyed"));
+        }
+        p.land();
+    }
+    GENERATED_EACH.store(0, Relaxed);
+    RUNNING.store(0, Relaxed);
+    clear_streamline_inputs();
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3108,21 +3124,26 @@ mod pacing_tests {
         use super::{
             ASKED, ASKED_GENERATOR, DLSS_MAX_CAP, MOST_GENERATED, NGX_FAIL_FEATURE_NOT_SUPPORTED,
             NGX_FAIL_INVALID_PARAMETER, Relaxed, apply_dlss_step_down, ask, ask_generator,
-            before_resize, reset_dlss_max_cap, should_step_down,
+            GENERATED_EACH, PENDING, PENDING_ANY, PRESENTING, RUNNING, before_destroy,
+            before_resize, held, remember_inputs, reset_dlss_max_cap, should_step_down,
         };
 
-        struct Restore(u32, u32, u32);
+        struct Restore(u32, u32, u32, u32, u32);
         impl Drop for Restore {
             fn drop(&mut self) {
                 ASKED.store(self.0, Relaxed);
                 ASKED_GENERATOR.store(self.1, Relaxed);
                 DLSS_MAX_CAP.store(self.2, Relaxed);
+                GENERATED_EACH.store(self.3, Relaxed);
+                RUNNING.store(self.4, Relaxed);
             }
         }
         let _restore = Restore(
             ASKED.load(Relaxed),
             ASKED_GENERATOR.load(Relaxed),
             DLSS_MAX_CAP.load(Relaxed),
+            GENERATED_EACH.load(Relaxed),
+            RUNNING.load(Relaxed),
         );
         reset_dlss_max_cap();
         assert!(!should_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
@@ -3138,6 +3159,20 @@ mod pacing_tests {
         assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
         before_resize();
         assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+
+        // A handoff must clear the previous generator and input selection
+        // even if no presenting side was made, and may run more than once.
+        assert!(held(&PRESENTING).is_none());
+        GENERATED_EACH.store(2, Relaxed);
+        RUNNING.store(2, Relaxed);
+        remember_inputs(1usize as super::This, None);
+        before_destroy();
+        assert_eq!(GENERATED_EACH.load(Relaxed), 0);
+        assert_eq!(RUNNING.load(Relaxed), 0);
+        assert!(!PENDING_ANY.load(Relaxed));
+        assert!(held(&PENDING).is_empty());
+        before_destroy();
+        assert!(held(&PRESENTING).is_none());
     }
 
     #[test]

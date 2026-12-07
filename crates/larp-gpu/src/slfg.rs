@@ -25,6 +25,8 @@
 //! signature check of the interposer. `LARP_STREAMLINE_LOG=<folder>`:
 //! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 4):
 //! back buffers of the swap chain while Streamline owns it.
+//! `LARP_SL_PRESENT_QUEUE=0` shares its presenting queue with title graphics;
+//! by default a separate direct queue leaves graphics free to render ahead.
 //!
 //! How many frames are generated follows the layer's frame generation
 //! setting (its menu: 2x to 6x), within what DLSS-G says this card gives.
@@ -179,6 +181,18 @@ pub(crate) fn live() -> bool {
 /// is made through it when the presenter is made).
 pub(crate) fn ready() -> bool {
     FG_READY.load(Acquire)
+}
+
+pub(crate) fn separate_present_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_SL_PRESENT_QUEUE").is_none()
+        || larp_core::switch::on("LARP_SL_PRESENT_QUEUE"))
+}
+
+/// A user-selected backend change is distinct from a failed proxy creation:
+/// the initialized runtime remains available when DLSS-G is selected again.
+pub(crate) fn swap_chain_released() {
+    SWAP_CHAIN_PROXIED.store(false, Release);
 }
 
 /// Reflex goes through Streamline ([`crate::reflex`]).
@@ -543,9 +557,9 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 
 /// The host device is made: it is handed to Streamline, and the direct
 /// queue is made through Streamline's device proxy. The native queue behind
-/// that proxy is returned for the host's own submissions (the swap chain is
-/// made on the proxy, [`swap_chain_factory`]); `None`: the host makes its
-/// queue as before.
+/// that proxy is returned as the presenting queue (the swap chain is made
+/// on the proxy, [`swap_chain_factory`]). Title rendering can use a separate
+/// queue; `None` leaves the host's normal queue creation in place.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if !SUPPORTED.load(Acquire) {
         return None;
@@ -778,7 +792,7 @@ impl TaggedTexture {
     pub(crate) fn capture(capture: crate::hudless::Capture) -> Self {
         Self {
             texture: capture.texture.clone(),
-            state: D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+            state: crate::hudless::REST.0 as u32,
             _lease: Box::new(capture),
         }
     }
@@ -951,6 +965,7 @@ impl Hudless {
 pub(crate) fn before_present(
     frame: u64,
     size: [u32; 2],
+    inputs: Option<crate::dlssfg::ForStreamline>,
     hudless: Option<TaggedTexture>,
     ui_color: Option<TaggedTexture>,
 ) {
@@ -966,7 +981,6 @@ pub(crate) fn before_present(
     };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -1210,7 +1224,11 @@ pub(crate) fn generated_each() -> u32 {
 /// completion fence protects tagged inputs on every host queue. If this
 /// runtime does not supply a usable fence, signal the presenting queue
 /// after Present instead (D3D12's presenting queue is ordered after DLSS-G).
-pub(crate) fn after_present(host: &crate::host::Host, present_ok: bool) {
+pub(crate) fn after_present(
+    host: &crate::host::Host,
+    present_ok: bool,
+    completion: Option<(ID3D12Fence, u64)>,
+) {
     let pending = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).pending.take();
     let on = live() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     let mut state = abi::DlssgState::default();
@@ -1238,7 +1256,7 @@ pub(crate) fn after_present(host: &crate::host::Host, present_ok: bool) {
         };
         let (fence, value) = sdk.map_or_else(|| {
             once!(info, "Streamline: using presenting-queue fence when the SDK input fence is unavailable");
-            host.streamline_completion_fence()
+            completion.unwrap_or_else(|| host.streamline_completion_fence())
         }, |point| {
             once!(info, "Streamline: using DLSS-G input-processing completion fence");
             point
@@ -1311,6 +1329,9 @@ pub(crate) fn status() -> Option<String> {
     }
     if let Some(why) = WHY_NOT.get() {
         return Some(format!("Streamline: {why}."));
+    }
+    if ready() && crate::dlssfg::asked_count() == 0 {
+        return Some("DLSS-G through Streamline: off.".to_owned());
     }
     if !live() {
         return Some("Streamline: not in (see the log).".to_owned());
