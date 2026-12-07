@@ -2985,6 +2985,43 @@ mod pacing_tests {
     };
 
     #[test]
+    fn ngx_step_down_and_cap_reset() {
+        use super::{
+            ASKED, ASKED_GENERATOR, DLSS_MAX_CAP, MOST_GENERATED, NGX_FAIL_FEATURE_NOT_SUPPORTED,
+            NGX_FAIL_INVALID_PARAMETER, Relaxed, apply_dlss_step_down, ask, ask_generator,
+            before_resize, reset_dlss_max_cap, should_step_down,
+        };
+
+        struct Restore(u32, u32, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ASKED.store(self.0, Relaxed);
+                ASKED_GENERATOR.store(self.1, Relaxed);
+                DLSS_MAX_CAP.store(self.2, Relaxed);
+            }
+        }
+        let _restore = Restore(
+            ASKED.load(Relaxed),
+            ASKED_GENERATOR.load(Relaxed),
+            DLSS_MAX_CAP.load(Relaxed),
+        );
+        reset_dlss_max_cap();
+        assert!(!should_step_down(1, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert!(!apply_dlss_step_down(2, NGX_FAIL_INVALID_PARAMETER));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+        assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), 1);
+        ask(2);
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+        assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        ask_generator(Some(1));
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+        assert!(apply_dlss_step_down(2, NGX_FAIL_FEATURE_NOT_SUPPORTED));
+        before_resize();
+        assert_eq!(DLSS_MAX_CAP.load(Relaxed), MOST_GENERATED);
+    }
+
+    #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
         assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
         assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));

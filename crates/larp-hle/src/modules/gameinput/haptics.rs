@@ -474,14 +474,15 @@ mod player {
         while !STOPPING.load(Ordering::Acquire) {
             // Avoid ambiguous audio-to-HID association with multiple wired pads.
             if super::super::playstation::wired_dualsense_count() != 1 {
+                unsupported_endpoint = None;
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, name))) => {
+                Ok(Some((device, name, supported))) => {
                     announced = false;
-                    if unsupported_endpoint.as_deref() == Some(name.as_str()) {
+                    if !supported && unsupported_endpoint.as_deref() == Some(name.as_str()) {
                         // Already warned about this endpoint's unsupported mix format;
                         // do not re-initialize or spam logs every 3 seconds.
                     } else {
@@ -524,7 +525,7 @@ mod player {
     }
 
     /// The controller's endpoint: a render endpoint by its name, with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
+    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String, bool)>> {
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
         unsafe {
@@ -552,12 +553,34 @@ mod player {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 let channels = (*format).nChannels;
+                let bits = (*format).wBitsPerSample;
+                let supported = supported_format(is_float_format(format), bits);
                 CoTaskMemFree(Some(format as *const _));
                 if channels == 4 {
-                    return Ok(Some((device, name)));
+                    return Ok(Some((device, name, supported)));
                 }
             }
             Ok(None)
+        }
+    }
+
+    fn supported_format(float: bool, bits: u16) -> bool {
+        (float && bits == 32) || (!float && bits == 16)
+    }
+
+    unsafe fn is_float_format(format: *const windows::Win32::Media::Audio::WAVEFORMATEX) -> bool {
+        // SAFETY: the caller owns a valid WASAPI mix format, including its extension.
+        unsafe {
+            let f = *format;
+            f.wFormatTag == FLOAT_TAG
+                || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
+                    // WAVEFORMATEXTENSIBLE: SubFormat after the 18-byte header and 6 more bytes.
+                    let sub = (format as *const u8)
+                        .add(24)
+                        .cast::<GUID>()
+                        .read_unaligned();
+                    sub == FLOAT_SUBTYPE
+                })
         }
     }
 
@@ -568,23 +591,12 @@ mod player {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             let f = *format;
-            let float = f.wFormatTag == FLOAT_TAG
-                || (f.wFormatTag == EXTENSIBLE_TAG && f.cbSize >= 22 && {
-                    // WAVEFORMATEXTENSIBLE: SubFormat after the 18-byte header and 6 more bytes.
-                    let sub = (format as *const u8)
-                        .add(24)
-                        .cast::<GUID>()
-                        .read_unaligned();
-                    sub == FLOAT_SUBTYPE
-                });
+            let float = is_float_format(format);
             let channels = usize::from(f.nChannels);
             let rate = f.nSamplesPerSec;
             let bits = f.wBitsPerSample;
-            let result =
-                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
-            CoTaskMemFree(Some(format as *const _));
-            result?;
-            if !(float && bits == 32 || !float && bits == 16) {
+            if channels != 4 || !supported_format(float, bits) {
+                CoTaskMemFree(Some(format as *const _));
                 tracing::warn!(
                     name,
                     bits,
@@ -593,6 +605,10 @@ mod player {
                 );
                 return Ok(PlayOutcome::UnsupportedFormat);
             }
+            let result =
+                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
+            CoTaskMemFree(Some(format as *const _));
+            result?;
             if rate != RATE {
                 tracing::warn!(
                     rate,

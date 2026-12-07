@@ -16187,6 +16187,7 @@ mod execute_own_retirement_tests {
         started: u64,
         finished: u64,
         submit: usize,
+        run_own: usize,
         next_token: u64,
     }
 
@@ -16196,6 +16197,7 @@ mod execute_own_retirement_tests {
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
             let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
             let prev_submit = SUBMIT_IN_PROGRESS.swap(0, Ordering::SeqCst);
+            let prev_run_own = RUN_OWN_ACTIVE.swap(0, Ordering::SeqCst);
             let next_token = {
                 let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
                 let prev = win.next_token;
@@ -16212,6 +16214,7 @@ mod execute_own_retirement_tests {
                 started: prev_started,
                 finished: prev_finished,
                 submit: prev_submit,
+                run_own: prev_run_own,
                 next_token,
             }
         }
@@ -16229,6 +16232,7 @@ mod execute_own_retirement_tests {
                 win.next_token = self.next_token;
             }
             SUBMIT_IN_PROGRESS.store(self.submit, Ordering::SeqCst);
+            RUN_OWN_ACTIVE.store(self.run_own, Ordering::SeqCst);
             STARTED.store(self.started, Ordering::SeqCst);
             FINISHED.store(self.finished, Ordering::SeqCst);
         }
@@ -16250,6 +16254,25 @@ mod execute_own_retirement_tests {
             std::thread::yield_now();
         }
         true
+    }
+
+    #[test]
+    fn run_own_guard_defers_retirement() {
+        let _state = StateGuard::enter(10, 10);
+        let retired = Arc::new(AtomicBool::new(false));
+        let retired_release = Arc::new(AtomicBool::new(false));
+        let guard = RunOwnGuard::enter();
+        assert_eq!(safe_stamp(), 11);
+        retire(FlagOnDrop(retired.clone()));
+        retire_release(64, FlagOnDrop(retired_release.clone()));
+        drop(guard);
+        bury(10);
+        assert!(!retired.load(Ordering::SeqCst));
+        assert!(!retired_release.load(Ordering::SeqCst));
+        FINISHED.store(11, Ordering::Release);
+        bury(11);
+        assert!(retired.load(Ordering::SeqCst));
+        assert!(wait_for_flag(&retired_release));
     }
 
     #[test]
