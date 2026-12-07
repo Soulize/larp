@@ -40,6 +40,10 @@ jobs:
               }
             }
           }
+          # A failed first build leaves the version unchanged and its tag absent.
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and -not (git tag --list "v$version")) {
+            $publish = $true
+          }
           $name = "oh-my-larp-v$version-windows-nvidia"
           "version=$version" >> $env:GITHUB_OUTPUT
           "name=$name" >> $env:GITHUB_OUTPUT

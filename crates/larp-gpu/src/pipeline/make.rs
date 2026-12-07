@@ -536,9 +536,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let is_mesh = p.is_mesh();
         match budgeted_wait(
             p.lasting(),
-            p.is_mesh(),
+            is_mesh,
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
