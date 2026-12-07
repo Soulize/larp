@@ -292,7 +292,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    use crate::cardmem::AllocationPolicy;
+    let (least, most) = match crate::cardmem::allocation_policy() {
+        AllocationPolicy::Default => (CARD_LEAST, CARD_MOST),
+        AllocationPolicy::DelusionFix => (CARD_LEAST, 384 << 20),
+        AllocationPolicy::Tight => (4 << 20, 256 << 20),
+    };
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -407,8 +412,14 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    use crate::cardmem::AllocationPolicy;
+    let cap = match crate::cardmem::allocation_policy() {
+        AllocationPolicy::Default => WINDOW_MAPPED_MOST,
+        AllocationPolicy::DelusionFix => 768 << 20,
+        AllocationPolicy::Tight => 192 << 20,
+    };
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > cap {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -1607,11 +1618,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+        let (idle_ms, vram_idle_ms) =
+            crate::cardmem::window_idle_ms(crate::host::ram_idle_ms(crate::host::available_physical_ram()));
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -4818,7 +4826,12 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let grid = if crate::cardmem::allocation_policy() == crate::cardmem::AllocationPolicy::DelusionFix {
+        1 << 20
+    } else {
+        WINDOW
+    };
+    let (start, len) = window_of(address, end, grid);
     let (start, len, over_taken) =
         crate::regions::classify_loose_window(address as usize, end as usize, start as usize, len as usize);
     let (start, len) = (start as u64, len as u64);

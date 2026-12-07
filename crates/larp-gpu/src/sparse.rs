@@ -78,6 +78,9 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+// DelusionFix batches ordinary idle unmaps to avoid frequent cross-queue waits.
+const UNMAP_BATCH_US: u64 = 500_000;
+const IDLE_FLUSH_THRESHOLD: usize = 64;
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,13 +170,14 @@ struct Registry {
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
+    last_idle_flush: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
 static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new(), last_idle_flush: 0 });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -461,9 +465,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let batched = crate::cardmem::strategy().delusion_recovery();
+    let idle_us = crate::cardmem::sparse_idle_us(IDLE_US);
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, dead, last_idle_flush, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -482,8 +488,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+        let flush_idle = !batched || !dead.is_empty() || idle.len() >= IDLE_FLUSH_THRESHOLD
+            || now >= last_idle_flush.saturating_add(UNMAP_BATCH_US);
+        let mut unmapped_idle = false;
+        while flush_idle && let Some(&(at, id, c)) = idle.front() {
+            if at.saturating_add(idle_us) > now {
                 break;
             }
             idle.pop_front();
@@ -499,6 +508,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[class].fetch_sub(1, Ordering::Relaxed);
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
+            unmapped_idle = true;
+        }
+        if unmapped_idle {
+            *last_idle_flush = now;
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };

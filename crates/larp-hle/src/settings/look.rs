@@ -107,7 +107,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.memory",
         &[
-            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            ("look.section.memory", &["+stream_budget", "+card_budget", "+low_vram_strategy", "*heap", "nvapi_cvv"]),
             ("look.section.dstorage", &["+dstorage_io", "+dstorage_workers"]),
         ],
     ),

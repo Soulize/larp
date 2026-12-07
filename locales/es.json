@@ -112,6 +112,8 @@
         "look.start.advisor.label": "Avisos al iniciar",
         "look.start.card_budget.about": "La memoria de la tarjeta que tiene en cuenta la capa, cuando es menor que la del sistema.",
         "look.start.card_budget.label": "Límite de VRAM",
+        "look.start.low_vram_strategy.about": "Predeterminado: asignación y recuperación de memoria del proyecto original. DelusionFix: su asignación para poca VRAM y recuperación más rápida. mem-only: asignación y recuperación de #393. extreme: asignación de #393 y recuperación de DelusionFix. Todas las opciones mantienen los cinco niveles de pools de texturas de #1017. Reinicia para aplicar.",
+        "look.start.low_vram_strategy.label": "Estrategia de VRAM reducida",
         "look.start.controls.about": "Qué dispositivos usa la capa: Auto (mando y teclado/ratón a la vez), solo teclado y ratón, o solo mando. Se aplica en el próximo inicio.",
         "look.start.controls.label": "Modo de entrada",
         "look.start.display_mode.about": "Ventana o pantalla completa sin bordes, al momento y en cada inicio. Alt+Intro también lo cambia mientras juegas.",

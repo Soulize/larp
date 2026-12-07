@@ -114,6 +114,8 @@
         "look.start.advisor.label": "Hinweise beim Start",
         "look.start.card_budget.about": "Der Kartenspeicher, nach dem sich die Schicht richtet, wenn er kleiner als der des Systems ist.",
         "look.start.card_budget.label": "VRAM-Grenze",
+        "look.start.low_vram_strategy.about": "Standard: Speicherzuweisung und -freigabe wie im Upstream. DelusionFix: dessen VRAM-sparende Zuweisung und schnellere Freigabe. mem-only: Zuweisung und Freigabe nach #393. extreme: Zuweisung nach #393 mit Freigabe nach DelusionFix. Alle Optionen verwenden weiterhin die fünfstufigen Textur-Pools aus #1017. Neustart erforderlich.",
+        "look.start.low_vram_strategy.label": "Strategie für wenig VRAM",
         "look.start.controls.about": "Welche Eingabegeräte verwendet werden: Auto (Controller sowie Tastatur/Maus gleichzeitig), nur Tastatur & Maus oder nur Controller. Wirkt beim nächsten Start.",
         "look.start.controls.label": "Eingabemodus",
         "look.start.display_mode.about": "Fenster oder randloses Vollbild, sofort und bei jedem Start. Alt+Eingabe wechselt auch im Spiel.",

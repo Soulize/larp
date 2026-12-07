@@ -110,6 +110,8 @@
         "look.start.advisor.label": "Avisos na inicialização",
         "look.start.card_budget.about": "A memória da placa que a camada considera, quando é menor que a do sistema.",
         "look.start.card_budget.label": "Limite de VRAM",
+        "look.start.low_vram_strategy.about": "Padrão: alocação e recuperação de memória do projeto original. DelusionFix: sua alocação para pouca VRAM e recuperação mais rápida. mem-only: alocação e recuperação do #393. extreme: alocação do #393 com recuperação do DelusionFix. Todas as opções mantêm os cinco níveis de pools de texturas do #1017. Reinicie para aplicar.",
+        "look.start.low_vram_strategy.label": "Estratégia para pouca VRAM",
         "look.start.controls.about": "Quais dispositivos a camada usa: Auto (controle e teclado/mouse juntos), somente teclado e mouse, ou somente controle. Vale na próxima inicialização.",
         "look.start.controls.label": "Modo de entrada",
         "look.start.display_mode.about": "Janela ou tela cheia sem bordas, na hora e a cada inicialização. Alt+Enter também alterna durante o jogo.",
