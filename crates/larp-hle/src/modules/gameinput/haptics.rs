@@ -111,7 +111,6 @@ fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
     HapticsSetting::Auto
 }
 
-#[cfg(windows)]
 pub(super) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire) && !LIVE_DISABLED.load(Ordering::Acquire)
 }
@@ -491,10 +490,10 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         || (setting == HapticsSetting::Auto && super::playstation::present())
     {
         start_player();
-        wake_player();
     } else if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
+    wake_player();
     true
 }
 
@@ -523,7 +522,7 @@ pub(super) fn reset_for_test() {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{ACTIVE, BACKLOG, DROPPED_CONTENDED, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{ACTIVE, BACKLOG, DROPPED_CONTENDED, GAIN, LIVE_DISABLED, LOG, RATE, STOPPING, interleave, lock};
 
     struct ActiveGuard;
     impl Drop for ActiveGuard {
@@ -576,6 +575,10 @@ mod player {
         let mut unsupported_endpoint: Option<String> = None;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
+            if LIVE_DISABLED.load(Ordering::Acquire) {
+                super::wait_for_retry(before_probe, Duration::from_secs(3));
+                continue;
+            }
             // Avoid ambiguous audio-to-HID association with multiple wired pads.
             if super::super::playstation::wired_dualsense_count() != 1 {
                 unsupported_endpoint = None;
@@ -771,9 +774,12 @@ mod player {
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
-            while !STOPPING.load(Ordering::Acquire) && super::super::playstation::wired_dualsense_count() == 1 {
+            while !STOPPING.load(Ordering::Acquire)
+                && !LIVE_DISABLED.load(Ordering::Acquire)
+                && super::super::playstation::wired_dualsense_count() == 1
+            {
                 std::thread::sleep(Duration::from_millis(3));
-                if STOPPING.load(Ordering::Acquire) {
+                if STOPPING.load(Ordering::Acquire) || LIVE_DISABLED.load(Ordering::Acquire) {
                     break;
                 }
                 let padding = client.GetCurrentPadding()?;

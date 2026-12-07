@@ -1740,7 +1740,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             .filter(|&s| s & crate::ffx::STATE_COMPUTE_READ == 0)
             .map(ffx_legacy_state);
         if let Some(from) = bias_move {
-            crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, 0x40);
+            crate::barriers::title_transitions(list, &[crate::barriers::Transition {
+                resource: reactive as usize,
+                subresource: u32::MAX,
+                before: from,
+                after: 0x40,
+            }]);
         }
         let bias_mask = if bias_mask_on() { input(list, reactive) } else { None };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
@@ -1786,7 +1791,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             (result, reset)
         };
         if let Some(from) = bias_move {
-            crate::barriers::title_transition(list, reactive as usize, u32::MAX, 0x40, from);
+            crate::barriers::title_transitions(list, &[crate::barriers::Transition {
+                resource: reactive as usize,
+                subresource: u32::MAX,
+                before: 0x40,
+                after: from,
+            }]);
         }
         // NGX left the list in a state of its own.
         state.after_foreign(list);

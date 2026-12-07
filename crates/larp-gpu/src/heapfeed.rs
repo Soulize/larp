@@ -786,17 +786,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The last range's bytes, taken with the lock let go.
         let mut owed: Option<Owed> = None;
         if from < to {
-            // Nearly always whole: no allocation under the lock.
-            let whole = [(from, to)];
-            let cut: Vec<(usize, usize)>;
-            let pieces: &[(usize, usize)] = if feed.cards_own.iter().any(|&(a, b)| a < to && b > from) {
-                cut = outside(from, to, &feed.cards_own);
-                &cut
-            } else {
-                &whole
-            };
+            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for &(a, b) in pieces {
+            for (a, b) in pieces {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(bytes) => {
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {

@@ -897,7 +897,7 @@ pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
     if !ANY_TAKEN.load(Acquire) || from >= to {
         return Vec::new();
     }
-    taken_in_map(&owned_map(), from, to)
+    taken_in_map(&owned_map().map, from, to)
 }
 
 fn taken_in_map(owned: &BTreeMap<usize, (usize, Owner)>, from: usize, to: usize) -> Vec<(usize, usize)> {
@@ -962,7 +962,7 @@ pub(crate) fn classify_loose_window(address: usize, end: usize, start: usize, le
     if !ANY_TAKEN.load(Acquire) {
         return (start, len, false);
     }
-    classify_loose_window_in_map(&owned_map(), address, end, start, len)
+    classify_loose_window_in_map(&owned_map().map, address, end, start, len)
 }
 
 fn classify_loose_window_in_map(
