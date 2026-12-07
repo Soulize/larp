@@ -1,212 +1,58 @@
-name: Prepare v1.2.0-4 integration
+name: Integrate updated PRs
 on:
   push:
     branches: [integration/v1.2.0-4]
 permissions:
   contents: write
 jobs:
-  prepare:
+  update:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Merge pinned upstream and resolve overlapping implementations
+      - name: Apply updated PR commits
         shell: bash
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch --no-tags https://github.com/larpcity/larp.git main
-          git fetch --no-tags https://github.com/larpcity/larp.git refs/pull/667/head:refs/remotes/upstream/pr-667
-          git switch --detach 993f5f9e47a878722c760768ec3170e405927245
-          git merge --no-commit --no-ff 6ef5191d8843790b4d8072820bdcdd64d4307106 || test -n "$(git diff --name-only --diff-filter=U)"
-          python3 - <<'PY'
-          from pathlib import Path
-          import re, subprocess
-          
-          UP = "6ef5191d8843790b4d8072820bdcdd64d4307106"
-          BASE = "993f5f9e47a878722c760768ec3170e405927245"
-          DS = "66ea1b8c9ddd723f37cc799eb5a1dff149a9bf6e"
-          def source(ref, path):
-              return subprocess.check_output(["git", "show", f"{ref}:{path}"], text=True)
-          def replace_once(s, old, new):
-              assert s.count(old) == 1, f"expected one match: {old[:120]!r}, found {s.count(old)}"
-              return s.replace(old, new, 1)
-          def section(s, start, end):
-              p = s.index(start)
-              return s[p:s.index(end, p)]
-          def transform(path, fn):
-              p = Path(path)
-              p.write_text(fn(p.read_text()))
-          def regions(s, handlers):
-              pat = re.compile(r"^<<<<<<< [^\n]+\n(.*?)^=======\n(.*?)^>>>>>>> [^\n]+\n", re.M | re.S)
-              found = list(pat.finditer(s))
-              assert len(found) == len(handlers), f"expected {len(handlers)} conflict regions, got {len(found)}"
-              it = iter(handlers)
-              return pat.sub(lambda m: next(it)(m[1], m[2]), s)
-          ours = lambda a, b: a
-          theirs = lambda a, b: b
-          both = lambda a, b: a + "\n" + b
-          
-          # Retain the customized README; the upstream conflict only edits the removed
-          # upstream release history. Keep both independent GPU timing/bias helpers.
-          transform("README.md", lambda s: regions(s, [ours]))
-          transform("crates/larp-gpu/src/dlss.rs", lambda s: regions(s, [both]))
-          transform("crates/larp-gpu/src/pipeline/blobs/tests.rs",
-                    lambda s: regions(s, [lambda a,b: a + "}\n\n" + b]))
-          
-          # Preserve the fork's mesh-pipeline budget policy (#1344), integrating the
-          # upstream quad variant wait switch and residency/timing changes (#1640/#1560).
-          p = "crates/larp-gpu/src/pipeline/make.rs"
-          s = regions(Path(p).read_text(), [theirs])
-          fn = """fn budgeted_wait(
-              lasting: bool,
-              is_mesh: bool,
-              is_quad_variant: bool,
-              dropped_once: bool,
-              budget: Option<Duration>,
-              quad_variant_waits: bool,
-          ) -> BudgetedWait {
-              if lasting {
-                  return BudgetedWait::DefaultPath;
-              }
-              if is_quad_variant && !quad_variant_waits {
-                  return BudgetedWait::SkipQuadVariant;
-              }
-              match budget {
-                  Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
-                  Some(d) if use_wait_budget(lasting, is_mesh, dropped_once) => BudgetedWait::Wait(d),
-                  _ => BudgetedWait::DefaultPath,
-              }
-          }"""
-          s,n=re.subn(r"fn budgeted_wait\([\s\S]*?\n\}",lambda m: fn,s,count=1); assert n==1
-          s,n=re.subn(r"match budgeted_wait\([\s\S]*?\n        \) \{",
-          """match budgeted_wait(
-                      p.lasting(),
-                      p.is_mesh(),
-                      p.base.is_some(),
-                      p.dropped_once.load(Ordering::Relaxed),
-                      pipeline_wait_budget(),
-                      quad_variant_waits(),
-                  ) {""",s,count=1); assert n==1
-          s=s.replace("        let is_mesh = p.is_mesh();\n", "")
-          testpat=re.compile(r"^    #\[test\]\n    fn \w+\(\) \{\n.*?^    \}\n",re.M|re.S)
-          s=testpat.sub(lambda m: "" if "budgeted_wait(" in m[0] else m[0],s)
-          test="""    #[test]
-              fn quad_mask_variants_and_mesh_pipelines_follow_their_wait_policy() {
-                  let duration = Duration::from_millis(8);
-                  for lasting in [false, true] {
-                      for is_mesh in [false, true] {
-                          for is_quad in [false, true] {
-                              for dropped_once in [false, true] {
-                                  for budget in [None, Some(duration)] {
-                                      for quad_waits in [false, true] {
-                                          let expected = if lasting {
-                                              BudgetedWait::DefaultPath
-                                          } else if is_quad && (!quad_waits || budget.is_some()) {
-                                              BudgetedWait::SkipQuadVariant
-                                          } else if let Some(b) = budget {
-                                              if is_mesh || !dropped_once {
-                                                  BudgetedWait::Wait(b)
-                                              } else {
-                                                  BudgetedWait::DefaultPath
-                                              }
-                                          } else {
-                                              BudgetedWait::DefaultPath
-                                          };
-                                          assert_eq!(
-                                              budgeted_wait(lasting, is_mesh, is_quad, dropped_once, budget, quad_waits),
-                                              expected
-                                          );
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                  }
-              }
-          
-          """
-          anchor="    #[test]\n    fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share()"
-          assert anchor in s
-          s=s.replace(anchor,test+anchor,1)
-          Path(p).write_text(s)
-          
-          # APU: the fork already has per-worker PCM scratch, FIFO workers, and direct
-          # PCM output. Port the official converter's lazy compaction and allocation-free
-          # drain to the asynchronous implementation.
-          p="crates/larp-hle/src/modules/apu.rs"
-          s=source(BASE,p); u=source(UP,p)
-          a="struct Converter {"; b="/// "+chr(96)+"LARP_VOICE_LOG"
-          s=replace_once(s,section(s,a,b),section(u,a,b))
-          s=s.replace("converter.input.len() / channels", "converter.input_frames()")
-          s=replace_once(s,"        let out: Vec<f32> = converter.output.drain(..give * channels).collect();\n","")
-          a="        for i in 0..give {\n            if deinterleaved {"; b="        let left = converter.output.len() / channels;"
-          u_start="        if deinterleaved {\n            let mut out = converter.output.drain(..give * 2);"
-          s=replace_once(s,section(s,a,b),section(u,u_start,b))
-          t=next(m[0] for m in testpat.finditer(u) if "fn converter_compacts_input_lazily_and_reuses_capacity()" in m[0])
-          anchor="    #[test]\n    fn the_converter_follows_its_pitch()"
-          s=replace_once(s,anchor,t+"\n"+anchor)
-          Path(p).write_text(s)
-          
-          # DSP: retain asynchronous scheduling and AVX2/FMA partition MAC from #1322.
-          # Use the official #1585 split FFT, ring traversal and scratch reuse.
-          p="crates/larp-hle/src/modules/dsp.rs"
-          s=source(BASE,p); u=source(UP,p)
-          a="#[derive(Clone, Copy, Default)]\nstruct Complex"; b="fn mac_partition_scalar("
-          s=replace_once(s,section(s,a,b),section(u,"struct FftPlan {","struct ConvolutionState {"))
-          a="struct ConvolutionState {"; b="struct DspPool {"
-          conv=section(u,a,"pub struct Dsp {")
-          conv=replace_once(conv,
-          """        let acc_re = &mut self.fft_re[..HALF_BINS];
-                  let acc_im = &mut self.fft_im[..HALF_BINS];""",
-          """        let acc_re: &mut [f32; HALF_BINS] = (&mut self.fft_re[..HALF_BINS]).try_into().unwrap();
-                  let acc_im: &mut [f32; HALF_BINS] = (&mut self.fft_im[..HALF_BINS]).try_into().unwrap();""")
-          conv=replace_once(conv,
-          """                for b in 0..HALF_BINS {
-                              let (xr, xi, ir_v, ii_v) = (xr[b], xi[b], ir_p[b], ii_p[b]);
-                              acc_re[b] += xr * ir_v - xi * ii_v;
-                              acc_im[b] += xr * ii_v + xi * ir_v;
-                          }""",
-          """                mac_partition(xr, xi, ir_p, ii_p, acc_re, acc_im);""")
-          s=replace_once(s,section(s,a,b),conv)
-          t=next(m[0] for m in testpat.finditer(u) if "fn fft_roundtrip_and_multi_partition_wrap_match_reference()" in m[0])
-          anchor="    #[test]\n    fn async_convolution_publishes_completion_and_matches_sync()"
-          s=replace_once(s,anchor,t+"\n"+anchor)
-          assert "Complex" not in s and "fft_buf" not in s
-          Path(p).write_text(s)
-          
-          # #667 was rebased onto the newer main including #1549. Use its reviewed
-          # scheduler implementation and retain the fork's documented 'all' option.
-          p="crates/larp-hle/src/modules/dstorage.rs"
-          s=source(DS,p)
-          s=replace_once(s,'        Some("auto") => shared_workers(all),\n','        Some("auto") => shared_workers(all),\n        Some("all") => all.clamp(1, 64),\n')
-          Path(p).write_text(s)
-          
-          # Reconcile upstream options with fork's configured launch defaults.
-          p="docs/environment-variables.md"
-          u=source(DS,p)
-          rows={line.split("|")[1].strip():line for line in u.splitlines() if line.startswith("| ")}
-          def storage_docs(a,b):
-              result=[]
-              for line in a.splitlines():
-                  key=line.split("|")[1].strip() if line.startswith("| ") else ""
-                  if key=="\x60LARP_DSTORAGE_PRIORITY\x60":
-                      result.append(rows[key])
-                  elif key=="\x60LARP_DSTORAGE_WORKERS\x60":
-                      result.append("| \x60LARP_DSTORAGE_WORKERS\x60 | \x60auto\x60, \x60all\x60, \x60<1..64>\x60 (clamped) | \x60auto\x60 | Worker thread count for DirectStorage decompression. \x60auto\x60 uses a quarter of logical processors (2 to 8); \x60all\x60 uses all logical processors, capped at 64. The upstream baseline for an unset or invalid value is bounded by installed RAM. |")
-                  else:
-                      result.append(line)
-              return "\n".join(result)+"\n"
-          transform(p,lambda s: regions(s,[lambda a,b:a+"\n".join(line for line in b.splitlines() if "LARP_QUAD_VARIANT_WAIT" in line)+"\n",storage_docs]))
-          
-          PY
-          git restore --source=993f5f9e47a878722c760768ec3170e405927245 --staged --worktree .github/workflows/ci.yml
-          git add -u
-          test -z "$(git diff --name-only --diff-filter=U)"
-          git diff --cached --check
-          git commit -m "Merge upstream main at 6ef5191 and update DirectStorage PR #667" -m "Base v1.2.0-1. Preserve fork-specific async audio processing and GPU/presentation changes; integrate #1585 split FFT and converter allocation optimizations, #1549 scheduling, and #1640 quad-mask policy."
+          git switch integration/v1.2.0-4-candidate
+          git fetch --no-tags https://github.com/larpcity/larp.git refs/pull/716/head:refs/remotes/upstream/pr-716 refs/pull/1353/head:refs/remotes/upstream/pr-1353 refs/pull/1418/head:refs/remotes/upstream/pr-1418 refs/pull/1439/head:refs/remotes/upstream/pr-1439 refs/pull/1403/head:refs/remotes/upstream/pr-1403 refs/pull/1416/head:refs/remotes/upstream/pr-1416 refs/pull/1413/head:refs/remotes/upstream/pr-1413 refs/pull/1425/head:refs/remotes/upstream/pr-1425 refs/pull/1309/head:refs/remotes/upstream/pr-1309 refs/pull/1315/head:refs/remotes/upstream/pr-1315 refs/pull/731/head:refs/remotes/upstream/pr-731 refs/pull/1421/head:refs/remotes/upstream/pr-1421 refs/pull/1448/head:refs/remotes/upstream/pr-1448
+          apply_group() {
+            local pr="$1"; shift
+            local start
+            start=$(git rev-parse HEAD)
+            for sha in "$@"; do
+              if git cherry-pick -x "$sha"; then
+                continue
+              fi
+              if test -z "$(git diff --name-only --diff-filter=U)"; then
+                git cherry-pick --skip
+                continue
+              fi
+              echo "PR_CONFLICT #$pr $sha"
+              git diff --cc
+              git cherry-pick --abort
+              git reset --hard "$start"
+              return 0
+            done
+            echo "PR_APPLIED #$pr"
+          }
+          apply_group 716 9353f4b9316459452f1398bbfd5c151d83e4e18c
+          apply_group 1353 04e95ae9c4326d9ec6c7f862384a3e3f38e6b8d3 378066fce93efb040b1bcab02634302a53888558 8dd0fe8136f56f1ad7f64ccab7175d5d8d9ef2ab
+          apply_group 1418 23235ae560b77ca38aab64740bfd8af32432233e
+          apply_group 1439 64e1db66df40c3c1dc15f0ccbcbc091e4a6d308b
+          apply_group 1403 5a29b12eeca9aef5f027c2ab93e8ef25ba72ed92
+          apply_group 1416 9bce384d63e9af3fbcdefaf157230b41ee31e163
+          apply_group 1413 b93721e330ac63d25a2e8dfb543f0e25c5dfd32b
+          apply_group 1425 feef623ebb13e5faa392edf170d27e3d14a04e63
+          apply_group 1309 080b24d311de64029e3e385456cfa7a6744cdb24 aed89773573777c2cb9fa598d7df043591f7f7b7
+          apply_group 1315 30976cd9c25cfafab1cf8aef8135b955536910ce
+          apply_group 731 7e4871967defd11db3a008387301655d375b1572
+          apply_group 1421 d8bbab45ae53546b34b6aae451a7a96d6e01b85b 25600c3101df53b4667d1b112bc1c73f385fa0da
+          apply_group 1448 57768c57c2f27e738980da6e6c6086fdfc2f563d e0582cccaeb57ca9481085e62d462d4518bde27a 006c60ad73f62a15077fc4d35180a645391ec7e9 3d61eb1375b9128e5434c0cd39e36e2caa530255
+          git diff --check 8451af3f257804af6c7222c74d900607b437d929 HEAD
           git push origin HEAD:refs/heads/integration/v1.2.0-4-candidate
-          git log -1 --oneline
+          git log --oneline 8451af3f257804af6c7222c74d900607b437d929..HEAD
