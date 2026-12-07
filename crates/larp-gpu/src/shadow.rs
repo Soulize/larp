@@ -100,6 +100,11 @@ pub(crate) struct Shadow {
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Skip `Owner::Taken` sub-ranges during `Shadow::copy` (true for windows
+    /// created clean of `Owner::Taken`, protecting against later `WindowBefore`
+    /// overlaps; false for fallback `window_over_taken` windows whose initial
+    /// ask itself intersected a taken buffer).
+    skip_taken: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -1968,6 +1973,7 @@ impl Shadow {
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
+            skip_taken: true,
             mapped: false,
             owned: false,
             taken: false,
@@ -3067,10 +3073,29 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        // One read of the region map both decides and drives the copy: a
+        // buffer taken or let go after it is seen at the next copy, never
+        // half in this one (`taken_in` is empty, without allocating, when
+        // nothing is taken).
+        let taken = if !self.owned && self.skip_taken { crate::regions::taken_in(from, to) } else { Vec::new() };
+        if !taken.is_empty() {
+            let mut copied = 0;
+            for (lo, hi) in outside(from, to, taken) {
+                #[cfg(feature = "diagnostics")]
+                crate::regions::read(lo, hi);
+                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
+                let at = unsafe { self.data.add(lo - start) };
+                crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                self.card_changed(lo - start, hi - start);
+                copied += hi - lo;
+            }
+            return copied;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -4794,6 +4819,9 @@ fn window_reach(address: u64, end: u64, window_end: u64, unsized_ask: bool) -> (
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     let (start, len) = window_of(address, end, WINDOW);
+    let (start, len, over_taken) =
+        crate::regions::classify_loose_window(address as usize, end as usize, start as usize, len as usize);
+    let (start, len) = (start as u64, len as u64);
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,
@@ -4850,12 +4878,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted). That is wrong only for an
-    // ask that reads them: an ask inside a buffer gets the buffer's copy
-    // (`lookup`), and a view through the window reads its own range alone,
-    // so only an ask whose reach meets the taken buffer is said as an error.
-    if crate::regions::touches_taken(start as usize, len as usize) {
+    // Partly over a taken buffer (`crate::wcheap`): reached only when the
+    // ask `[address, end)` itself meets it, so the window could not be
+    // clamped clear of it (`classify_loose_window`). Mirrored as any window,
+    // its bytes there title memory's (counted), and it keeps mirroring that
+    // range (`skip_taken` false). That is wrong only for an ask that reads
+    // them: an ask inside a buffer gets the buffer's copy (`lookup`), and a
+    // view through the window reads its own range alone, so only an ask
+    // whose reach meets the taken buffer is said as an error.
+    if over_taken {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
@@ -4895,6 +4926,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.skip_taken = !over_taken;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);
