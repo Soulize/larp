@@ -82,6 +82,49 @@ pub fn install_dualsense_triggers() {
     }
 }
 
+/// Updates the DualSense LED light bar colour live from the F10 menu
+/// (`None` or `"dynamic"` returns control to the title's live light bar).
+pub fn set_dualsense_lightbar(spec: Option<&str>) {
+    playstation::set_live_lightbar(spec);
+}
+
+/// Toggles USB PadHaptics live from the F10 menu when the mixer hook is active.
+/// Returns `false` if haptics was disabled at startup and requires a restart.
+pub fn set_dualsense_haptics(mode: &str) -> bool {
+    #[cfg(windows)]
+    {
+        haptics::set_live_mode(mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed for live toggling.
+pub fn dualsense_haptics_live() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::is_hooked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.
+pub fn set_dualsense_haptics_gain_db(db: f32) {
+    haptics::set_gain_db(db);
+}
+
+/// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
+/// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_intensity(spec: &str) {
+    playstation::set_live_trigger_intensity(spec);
+}
+
 /// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
 /// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).

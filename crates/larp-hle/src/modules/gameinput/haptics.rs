@@ -74,14 +74,46 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static DROPPED_CONTENDED: AtomicU64 = AtomicU64::new(0);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HapticsSetting {
+    Off,
+    Auto,
+    ForceOn,
+}
+
+fn parse_haptics_setting(raw: Option<&str>) -> HapticsSetting {
+    let Some(val) = raw.map(str::trim) else {
+        return HapticsSetting::Auto;
+    };
+    if val.is_empty() {
+        return HapticsSetting::Auto;
+    }
+    if val == "0"
+        || val.eq_ignore_ascii_case("off")
+        || val.eq_ignore_ascii_case("false")
+        || val.eq_ignore_ascii_case("no")
+    {
+        return HapticsSetting::Off;
+    }
+    if val == "1"
+        || val.eq_ignore_ascii_case("on")
+        || val.eq_ignore_ascii_case("true")
+        || val.eq_ignore_ascii_case("yes")
+    {
+        return HapticsSetting::ForceOn;
+    }
+    HapticsSetting::Auto
+}
+
 #[cfg(windows)]
 pub(super) fn active() -> bool {
-    ACTIVE.load(Ordering::Acquire)
+    ACTIVE.load(Ordering::Acquire) && !LIVE_DISABLED.load(Ordering::Acquire)
 }
 
 /// Stereo frames from the mixer to the player.
@@ -224,7 +256,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
-        if ACTIVE.load(Ordering::Acquire) && pad_haptics_group(base) == Some(group) {
+        if active() && pad_haptics_group(base) == Some(group) {
             take(group);
         }
         let original = TRAMPOLINE.load(Ordering::Relaxed);
@@ -426,10 +458,44 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 /// Wake an existing haptics player immediately after reconnect.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) && !LIVE_DISABLED.load(Ordering::Acquire) {
         start_player();
         wake_player();
     }
+}
+
+/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_gain_db(db: f32) {
+    if !db.is_finite() {
+        return;
+    }
+    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+    GAIN.store(linear.to_bits(), Ordering::Relaxed);
+}
+
+/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Applies a live USB PadHaptics mode when the mixer hook is installed.
+#[cfg(windows)]
+pub(super) fn set_live_mode(mode: &str) -> bool {
+    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    let setting = parse_haptics_setting(Some(mode));
+    LIVE_DISABLED.store(setting == HapticsSetting::Off, Ordering::Release);
+    if setting == HapticsSetting::ForceOn
+        || (setting == HapticsSetting::Auto && super::playstation::present())
+    {
+        start_player();
+        wake_player();
+    } else if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+    true
 }
 
 #[cfg(windows)]
@@ -451,6 +517,7 @@ pub(super) fn player_started_for_test() -> bool {
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
 }
 
 /// Plays the ring on the controller's audio endpoint.
@@ -897,5 +964,22 @@ mod tests {
         let dummy = [0u8; 32];
         // Undersized image refuses cleanly before reading OUTPUT_STEP.
         assert!(unsafe { hook_target(dummy.as_ptr() as usize, dummy.len()) }.is_none());
+    }
+
+    #[test]
+    fn live_gain_updates_linear_scale_and_clamps() {
+        set_gain_db(0.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+        set_gain_db(6.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
+        set_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_gain_db(-100.0);
+        let min_scale = 10f32.powf(-24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+        set_gain_db(f32::NAN);
+        set_gain_db(f32::INFINITY);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
     }
 }

@@ -48,9 +48,10 @@ const REPEAT_EVERY: Duration = Duration::from_millis(90);
 /// stuck key or button cannot permanently lock out input devices (#1254).
 pub(crate) const SWALLOW_MAX: Duration = Duration::from_secs(2);
 
-/// Tracks the specific digital inputs held when closing the F10 menu (or
-/// finishing a key rebind) so only the closing press is swallowed. Analog
-/// stick/trigger drift or unrelated keys cannot hold input blocked (#1254).
+/// Tracks every digital input held when closing the F10 menu (or finishing a
+/// key rebind) so held keys/buttons are swallowed until released or
+/// [`SWALLOW_MAX`] elapses. Analog stick/trigger drift or unrelated inputs
+/// pressed after close cannot hold input blocked (#1254).
 #[derive(Clone, Debug)]
 pub(crate) struct Swallow {
     actions: u32,
@@ -156,10 +157,10 @@ pub(super) struct Menu {
     rebind: Option<Rebind>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
-    /// After the import's file dialog closed: the menu and the title get no
-    /// input until every key has been up this long (the dialog's Enter / Esc
-    /// may still be down, or its focus not yet back).
-    dialog_release: Option<Instant>,
+    /// After the import's file dialog closed: `(started, until)` — the menu and
+    /// title get no input until every key has been up for `DIALOG_RELEASE`,
+    /// bounded by `started + SWALLOW_MAX` so a stuck key cannot wedge input.
+    dialog_release: Option<(Instant, Instant)>,
     /// What was held at the last poll.
     held: u32,
     /// Digital gamepad button bitmask from the current poll (for targeted close swallow).
@@ -168,7 +169,7 @@ pub(super) struct Menu {
     last_vks: Vec<u8>,
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
-    /// Closed, and the title ignores only the closing key/buttons until released (bounded).
+    /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
@@ -324,16 +325,35 @@ fn release_step(until: Instant, now: Instant, anything: bool) -> Option<Instant>
     }
 }
 
-/// Legacy signature kept for callers/tests without raw key list.
-#[allow(dead_code)]
-pub fn input(held: u32, anything: bool) -> bool {
-    input_with_keys(held, anything, &[])
+/// Bounded variant of [`release_step`]: caps the post-dialog wait at
+/// `started + SWALLOW_MAX` so a stuck key cannot wedge input indefinitely.
+fn release_step_bounded(started: Instant, until: Instant, now: Instant, anything: bool) -> Option<Instant> {
+    let cap = started + SWALLOW_MAX;
+    if now >= cap {
+        return None;
+    }
+    release_step(until.min(cap), now, anything).map(|next| next.min(cap))
 }
 
-/// Legacy signature kept for callers/tests without digital gamepad button bitmask.
-#[allow(dead_code)]
-pub fn input_with_keys(held: u32, _anything: bool, raw_vks: &[u8]) -> bool {
-    input_with_state(held, 0, raw_vks)
+/// Advances the post-close swallow state when the menu is closed.
+/// Returns `(block_title, expired_while_held)` and clears `swallow` once
+/// released or past [`SWALLOW_MAX`].
+fn post_close_step(
+    swallow: &mut Option<Swallow>,
+    held: u32,
+    pad_buttons: u32,
+    raw_vks: &[u8],
+    now: Instant,
+) -> (bool, bool) {
+    let Some(sw) = swallow.as_ref() else {
+        return (false, false);
+    };
+    if sw.active(held, pad_buttons, raw_vks, now) {
+        return (true, false);
+    }
+    let expired_while_held = sw.any_held(held, pad_buttons, raw_vks);
+    *swallow = None;
+    (false, expired_while_held)
 }
 
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
@@ -355,7 +375,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
         s.menu.held = held;
-        s.menu.dialog_release = Some(now + DIALOG_RELEASE);
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
         if s.menu.open {
             show(s);
         }
@@ -365,9 +385,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         s.menu.held = held;
         return true;
     }
-    if let Some(until) = s.menu.dialog_release {
+    if let Some((started, until)) = s.menu.dialog_release {
         let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
-        s.menu.dialog_release = release_step(until, now, dialog_held);
+        s.menu.dialog_release = release_step_bounded(started, until, now, dialog_held).map(|next| (started, next));
         // Whatever was down at the end counts as released: nothing fires from it.
         s.menu.held = if s.menu.dialog_release.is_some() { held } else { 0 };
         return true;
@@ -481,21 +501,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         return true;
     }
     if !s.menu.open {
-        if let Some(ref sw) = s.menu.swallow {
-            if sw.active(held, pad_buttons, raw_vks, now) {
-                return true;
-            }
-            if sw.any_held(held, pad_buttons, raw_vks) {
-                tracing::warn!(
-                    actions = held & sw.actions,
-                    pad_buttons = pad_buttons & sw.pad_buttons,
-                    "settings menu: post-close input swallow expired after {} ms with closing input still held",
-                    SWALLOW_MAX.as_millis()
-                );
-            }
-            s.menu.swallow = None;
+        let snapshot = s.menu.swallow.as_ref().map(|sw| (sw.actions, sw.pad_buttons));
+        let (block, expired_while_held) = post_close_step(&mut s.menu.swallow, held, pad_buttons, raw_vks, now);
+        if expired_while_held && let Some((actions, sw_pad)) = snapshot {
+            tracing::warn!(
+                actions = held & actions,
+                pad_buttons = pad_buttons & sw_pad,
+                "settings menu: post-close input swallow expired after {} ms with closing input still held",
+                SWALLOW_MAX.as_millis()
+            );
         }
-        return false;
+        return block;
     }
     let mut act = pressed;
     match s.menu.repeat {
@@ -1384,8 +1400,51 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
+        let t0 = Instant::now();
+        let until = t0 + DIALOG_RELEASE;
+        // Enter still down: the wait starts over from now.
+        let later = t0 + DIALOG_RELEASE * 2;
+        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
+        // Nothing down but the time is not up (focus may not be back yet).
+        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
+        // Up for the whole time: over.
+        assert_eq!(release_step(until, until, false), None);
+        // Bounded variant stops extending once SWALLOW_MAX elapses even if a key stays stuck.
+        assert_eq!(
+            release_step_bounded(t0, until, t0 + SWALLOW_MAX - Duration::from_millis(50), true),
+            Some(t0 + SWALLOW_MAX)
+        );
+        assert_eq!(release_step_bounded(t0, until, t0 + SWALLOW_MAX, true), None);
+    }
+}
+
+#[cfg(test)]
 mod swallow_tests {
     use super::*;
+
+    #[test]
+    fn post_close_step_clears_swallow_on_release_and_reports_expiry_when_stuck() {
+        let t0 = Instant::now();
+        let mut sw = Some(Swallow::start(TOGGLE, 0x3, &[0x79], t0));
+        // Held immediately after close: blocks title and keeps swallow armed.
+        assert_eq!(post_close_step(&mut sw, TOGGLE, 0x3, &[0x79], t0 + Duration::from_millis(50)), (true, false));
+        assert!(sw.is_some());
+        // Released cleanly: unblocks title, clears swallow, no expiry warning.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[], t0 + Duration::from_millis(80)), (false, false));
+        assert!(sw.is_none());
+        // Subsequent polls with no swallow stay unblocked.
+        assert_eq!(post_close_step(&mut sw, 0, 0, &[b'W'], t0 + Duration::from_millis(100)), (false, false));
+
+        // Stuck key hitting SWALLOW_MAX: unblocks title, clears swallow, signals expiry.
+        let mut stuck = Some(Swallow::start(TOGGLE, 0, &[0x79], t0));
+        assert_eq!(post_close_step(&mut stuck, TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX), (false, true));
+        assert!(stuck.is_none());
+    }
 
     #[test]
     fn closing_swallow_ignores_unrelated_keys_and_analog_drift() {
@@ -1441,23 +1500,5 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
-    }
-}
-
-#[cfg(test)]
-mod release_tests {
-    use super::*;
-
-    #[test]
-    fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
-        let t0 = Instant::now();
-        let until = t0 + DIALOG_RELEASE;
-        // Enter still down: the wait starts over from now.
-        let later = t0 + DIALOG_RELEASE * 2;
-        assert_eq!(release_step(until, later, true), Some(later + DIALOG_RELEASE));
-        // Nothing down but the time is not up (focus may not be back yet).
-        assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
-        // Up for the whole time: over.
-        assert_eq!(release_step(until, until, false), None);
     }
 }
