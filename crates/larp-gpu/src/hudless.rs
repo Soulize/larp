@@ -86,7 +86,6 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
-    id: u64,
     /// The host texture copied (its address).
     target: usize,
     capture: Capture,
@@ -102,7 +101,7 @@ pub(crate) struct Capture {
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static HUD_PENDING: Mutex<Vec<(u64, Copied)>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -252,8 +251,8 @@ pub(crate) fn before_target_draw(
     // list has run.
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, capture: copy });
+    pending.retain(|(recorded, _)| id.saturating_sub(*recorded) < 16);
+    pending.push((id, Copied { target: shown, capture: copy }));
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -473,8 +472,7 @@ pub(crate) fn submitted(id: u64) {
     }
     let copied = {
         let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
+        take_pending(&mut pending, id)
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
@@ -482,6 +480,19 @@ pub(crate) fn submitted(id: u64) {
             submitted.remove(0);
         }
         submitted.push(copied);
+    }
+}
+
+fn take_pending<T>(pending: &mut Vec<(u64, T)>, id: u64) -> Option<T> {
+    let at = pending.iter().position(|(recorded, _)| *recorded == id)?;
+    Some(pending.swap_remove(at).1)
+}
+
+/// A list reset or destruction discards its unsubmitted copy. Release the
+/// pending lease too, so abandoned recordings cannot fill the capture ring.
+pub(crate) fn discard_recording(id: u64) {
+    if id != 0 {
+        let _ = take_pending(&mut lock(&HUD_PENDING), id);
     }
 }
 
@@ -533,6 +544,25 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Capture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_recording_releases_its_capture_lease() {
+        let abandoned = Arc::new(());
+        let abandoned_lease = Arc::downgrade(&abandoned);
+        let submitted = Arc::new(());
+        let submitted_lease = Arc::downgrade(&submitted);
+        let mut pending = vec![(1, abandoned), (2, submitted)];
+
+        let submitted = take_pending(&mut pending, 2).unwrap();
+        drop(take_pending(&mut pending, 1));
+        assert_eq!(abandoned_lease.strong_count(), 0);
+        assert_eq!(submitted_lease.strong_count(), 1);
+        assert!(take_pending(&mut pending, 1).is_none());
+        assert!(pending.is_empty());
+
+        drop(submitted);
+        assert_eq!(submitted_lease.strong_count(), 0);
+    }
 
     #[test]
     fn complement_finds_cinematic_bars_and_ignores_full_scissor() {

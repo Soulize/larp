@@ -144,6 +144,7 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
@@ -591,6 +592,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         dlssg_set_options: f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions),
         dlssg_get_state: f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState),
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
+        reflex_get_state: f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
     };
@@ -745,6 +747,11 @@ static TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static PRESENT_MAX_US: AtomicU64 = AtomicU64::new(0);
+static SDK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
+static LAST_REFLEX_REPORT: AtomicU64 = AtomicU64::new(0);
 
 /// Owns every resource tagged for one present until DLSS-G finishes reading
 /// it. The recording's own submission fence separately protects its writes.
@@ -783,7 +790,7 @@ pub(crate) fn reap_inputs() {
 /// A tag owns the resource AND the lease preventing it from being
 /// overwritten by another recording. Title-owned resources are snapshotted.
 pub(crate) struct TaggedTexture {
-    texture: ID3D12Resource,
+    pub(crate) texture: ID3D12Resource,
     state: u32,
     _lease: Box<dyn std::any::Any + Send>,
 }
@@ -821,12 +828,28 @@ fn input_fence_rejects_device_removed_and_incomplete_values() {
 pub(crate) struct Hudless {
     composer: Option<crate::planes::Composer>,
     output: Option<([u32; 2], DXGI_FORMAT, Arc<ID3D12Resource>)>,
+    ui_alpha: Option<([u32; 2], DXGI_FORMAT, Arc<ID3D12Resource>)>,
     scene_snapshot: Option<Arc<ID3D12Resource>>,
     ui_snapshot: Option<Arc<ID3D12Resource>>,
     last_used_ms: u64,
 }
 
 impl Hudless {
+    /// Lease the HUDless and alpha targets written by the main scene/UI
+    /// composition. No second scene draw or full-color snapshot is needed.
+    pub(crate) fn composition_inputs(
+        &mut self,
+        host: &crate::host::Host,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Option<(TaggedTexture, TaggedTexture)> {
+        let hudless = self.target(host, size, format, false)?;
+        let alpha = self.target(host, size, DXGI_FORMAT_R8_UNORM, true)?;
+        self.scene_snapshot = None;
+        self.ui_snapshot = None;
+        Some((hudless, alpha))
+    }
+
     /// Preserve an exact, independently leased copy of a title-owned input.
     /// The original may be written by another queue as soon as the present
     /// list's fence passes; DLSS-G sees only this immutable snapshot.
@@ -897,13 +920,39 @@ impl Hudless {
         output_color_space: DXGI_COLOR_SPACE_TYPE,
         base: crate::planes::Plane<'_>,
     ) -> Option<TaggedTexture> {
-        self.last_used_ms = crate::host::now_ms();
         if self.composer.is_none() {
             self.composer = Some(crate::planes::Composer::new(&host.device)
                 .inspect_err(|error| once!(warn, %error, "Streamline: could not create the HUD-free composer"))
                 .ok()?);
         }
-        let state = if self.output.as_ref().is_none_or(|(old_size, old_format, texture)| {
+        let output = self.target(host, size, format, false)?;
+        let texture = &output.texture;
+        // SAFETY: this slot exclusively leases a shader-readable output.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+        }
+        let recorded = self.composer.as_mut()?.record(host, list, texture, size, format, output_color_space, base, &[], None);
+        // SAFETY: restore the tagged output even when the optional draw failed.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        recorded.then_some(output)
+    }
+
+    fn target(
+        &mut self,
+        host: &crate::host::Host,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        alpha: bool,
+    ) -> Option<TaggedTexture> {
+        self.last_used_ms = crate::host::now_ms();
+        let slot = if alpha { &mut self.ui_alpha } else { &mut self.output };
+        if slot.as_ref().is_none_or(|(old_size, old_format, texture)| {
             (*old_size, *old_format) != (size, format) || Arc::strong_count(texture) != 1
         }) {
             let mut texture = None;
@@ -923,37 +972,20 @@ impl Hudless {
                         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                         ..Default::default()
                     },
-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     None,
                     &mut texture,
                 )
             }
-            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate the HUD-free output"))
+            .inspect_err(|error| once!(warn, %error, "Streamline: could not allocate a composition input"))
             .ok()?;
             let texture = texture?;
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
-            self.output = Some((size, format, Arc::new(texture)));
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-        } else {
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        };
-        let (_, _, texture) = self.output.as_ref()?;
-        // SAFETY: this slot's output has the state left by its previous
-        // submitted recording, or the initial state when just allocated.
-        unsafe {
-            list.ResourceBarrier(&[crate::host::transition(texture, state, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            *slot = Some((size, format, Arc::new(texture)));
         }
-        let recorded = self.composer.as_mut()?.record(host, list, texture, size, format, output_color_space, base, &[]);
-        // SAFETY: the compositor leaves the output in render-target state.
-        // Restore its state even when no draw was recorded; the caller still
-        // submits the main presentation list when the optional tag is absent.
-        unsafe {
-            list.ResourceBarrier(&[crate::host::transition(
-                texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-        }
-        recorded.then(|| TaggedTexture::owned(texture.clone()))
+        let (_, _, texture) = slot.as_ref()?;
+        Some(TaggedTexture::owned(texture.clone()))
     }
 }
 
@@ -968,6 +1000,7 @@ pub(crate) fn before_present(
     inputs: Option<crate::dlssfg::ForStreamline>,
     hudless: Option<TaggedTexture>,
     ui_color: Option<TaggedTexture>,
+    ui_alpha: Option<TaggedTexture>,
 ) {
     if !live() {
         return;
@@ -1001,8 +1034,9 @@ pub(crate) fn before_present(
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
     let has_hudless = hudless.is_some();
     let has_ui = ui_color.is_some();
+    let has_ui_alpha = ui_alpha.is_some();
     let tagged = inputs.as_ref().is_some_and(|f| {
-        let constants = f.constants(previous_sizes != sizes);
+        let constants = f.constants(frame, previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -1027,6 +1061,13 @@ pub(crate) fn before_present(
                 size,
             ));
         }
+        if let Some(u) = &ui_alpha {
+            resources.push((
+                abi::Resource::texture(u.texture.as_raw(), u.state),
+                abi::BUFFER_UI_ALPHA,
+                size,
+            ));
+        }
         let mut tags: Vec<abi::ResourceTag> = resources
             .iter_mut()
             .map(|(r, kind, ext)| {
@@ -1040,6 +1081,10 @@ pub(crate) fn before_present(
         }
         if !has_ui {
             tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA,
+                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
+        if !has_ui_alpha {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_ALPHA,
                 abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         }
         // SAFETY: tags of live textures of ours in their state of rest;
@@ -1056,6 +1101,7 @@ pub(crate) fn before_present(
             back_buffer = ?size,
             hudless = has_hudless,
             ui_color = has_ui,
+            ui_alpha = has_ui_alpha,
             near = constants.camera_near,
             far = constants.camera_far,
             fov = constants.camera_fov,
@@ -1073,6 +1119,7 @@ pub(crate) fn before_present(
             abi::BUFFER_MOTION_VECTORS,
             abi::BUFFER_HUDLESS_COLOR,
             abi::BUFFER_UI_COLOR_AND_ALPHA,
+            abi::BUFFER_UI_ALPHA,
         ]
         .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
         // SAFETY: null tags.
@@ -1083,7 +1130,7 @@ pub(crate) fn before_present(
     if tagged && state.on {
         state.previous_sizes = sizes;
         if let Some(f) = inputs.as_ref() {
-            f.accept();
+            f.accept(frame);
         }
     } else {
         crate::dlssfg::clear_streamline_history();
@@ -1093,7 +1140,7 @@ pub(crate) fn before_present(
         // until after Present even when DLSS-G was switched off.
         let mut lifetime = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert!(lifetime.pending.is_none());
-        lifetime.pending = Some(Box::new((f.keep, hudless, ui_color)));
+        lifetime.pending = Some(Box::new((f.keep, hudless, ui_color, ui_alpha)));
     }
 }
 
@@ -1228,7 +1275,11 @@ pub(crate) fn after_present(
     host: &crate::host::Host,
     present_ok: bool,
     completion: Option<(ID3D12Fence, u64)>,
+    call: std::time::Duration,
 ) {
+    let us = call.as_micros() as u64;
+    PRESENT_US.fetch_add(us, Relaxed);
+    PRESENT_MAX_US.fetch_max(us, Relaxed);
     let pending = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).pending.take();
     let on = live() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     let mut state = abi::DlssgState::default();
@@ -1243,8 +1294,7 @@ pub(crate) fn after_present(
     };
     if let Some(resources) = pending {
         let value = state.last_present_inputs_processing_completion_fence_value;
-        let sdk = if present_ok && code == 0 && state.status == 0
-            && state.num_frames_actually_presented > 1 && value != 0
+        let sdk = if present_ok && code == 0 && state.status == 0 && value != 0
         {
             // SAFETY: the SDK returns a borrowed ID3D12Fence pointer on
             // D3D12. Take our own COM reference before leaving this call.
@@ -1255,9 +1305,11 @@ pub(crate) fn after_present(
             None
         };
         let (fence, value) = sdk.map_or_else(|| {
+            FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);
             once!(info, "Streamline: using presenting-queue fence when the SDK input fence is unavailable");
             completion.unwrap_or_else(|| host.streamline_completion_fence())
         }, |point| {
+            SDK_INPUT_FENCES.fetch_add(1, Relaxed);
             once!(info, "Streamline: using DLSS-G input-processing completion fence");
             point
         });
@@ -1266,6 +1318,9 @@ pub(crate) fn after_present(
         });
     }
     reap_inputs();
+    if !present_ok || code != 0 || state.status != 0 {
+        crate::dlssfg::clear_streamline_history();
+    }
     if code != 0 {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1349,29 +1404,103 @@ pub(crate) fn status() -> Option<String> {
     Some(said)
 }
 
-/// A line for the frame-rate report.
-#[allow(dead_code)]
+/// Completed reports newer than the last sample, counted once even if the
+/// driver's report array repeats a frame or returns them out of order.
+/// Zero timing fields are unavailable data, not an idle GPU measurement.
+fn reflex_gpu_times(reports: &[abi::ReflexReport], after: u64) -> Option<(u64, usize, f64, f64)> {
+    let mut completed: Vec<_> = reports.iter().filter(|report| {
+        report.frame_id > after
+            && report.gpu_render_start_time != 0
+            && report.gpu_render_end_time > report.gpu_render_start_time
+            && report.gpu_active_render_time_us != 0
+            && report.gpu_frame_time_us != 0
+    }).collect();
+    completed.sort_unstable_by_key(|report| report.frame_id);
+    completed.dedup_by_key(|report| report.frame_id);
+    let latest = completed.last()?.frame_id;
+    let samples = completed.len();
+    let active_us: u64 = completed.iter().map(|report| u64::from(report.gpu_active_render_time_us)).sum();
+    let frame_us: u64 = completed.iter().map(|report| u64::from(report.gpu_frame_time_us)).sum();
+    Some((latest, samples, active_us as f64 / samples as f64 / 1e3, frame_us as f64 / samples as f64 / 1e3))
+}
+
+/// Called once by the ordinary five-second frame-rate report, including
+/// release builds. Reflex's latest completed samples have their own count;
+/// they need not cover every frame since the previous report.
 pub(crate) fn line(frames: f64) {
-    if !live() {
-        return;
-    }
     let presents = PRESENTS.swap(0, Relaxed);
     if presents == 0 {
         return;
     }
-    tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+    let tagged = TAGGED.swap(0, Relaxed);
+    let untagged = UNTAGGED.swap(0, Relaxed);
+    let shown = SHOWN.swap(0, Relaxed);
+    let present_us = PRESENT_US.swap(0, Relaxed);
+    let present_max_us = PRESENT_MAX_US.swap(0, Relaxed);
+    let sdk_fences = SDK_INPUT_FENCES.swap(0, Relaxed);
+    let fallback_fences = FALLBACK_INPUT_FENCES.swap(0, Relaxed);
+    let retained = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).retained.len();
+    tracing::info!(
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {tagged} tagged, {untagged} without inputs, {shown} frames shown by DLSS-G, status {:#x}; \
+         Present CPU {:.2} ms on average, {:.2} ms the longest; input fences {sdk_fences} SDK, {fallback_fences} presenting-queue fallback, {retained} retained input sets",
         presents as f64 / frames.max(1.0),
-        TAGGED.swap(0, Relaxed),
-        UNTAGGED.swap(0, Relaxed),
-        SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
+        present_us as f64 / presents as f64 / 1e3,
+        present_max_us as f64 / 1e3,
+    );
+    let Some(get) = FUNCTIONS.get().and_then(|functions| functions.reflex_get_state) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: slReflexGetState is unavailable");
+        return;
+    };
+    let mut state = abi::ReflexState::default();
+    // SAFETY: the SDK fills the initialized state and its report arrays.
+    let code = unsafe { get(&mut state) };
+    if code != 0 || !state.latency_report_available {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: result {code}, latency reports available {}", state.latency_report_available);
+        return;
+    }
+    let Some((latest, samples, active_ms, frame_ms)) = reflex_gpu_times(&state.frame_report, LAST_REFLEX_REPORT.load(Relaxed)) else {
+        tracing::info!("  Streamline Reflex GPU timings unavailable: no new completed reports with GPU timing data");
+        return;
+    };
+    LAST_REFLEX_REPORT.store(latest, Relaxed);
+    tracing::info!(
+        "  Streamline Reflex GPU timings over {samples} new completed frame reports: GPU active render {active_ms:.2} ms/frame, GPU frame {frame_ms:.2} ms/frame (averages)"
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflex_gpu_times_use_only_new_complete_nonzero_reports() {
+        let report = |frame_id, active_us, frame_us| abi::ReflexReport {
+            frame_id,
+            gpu_render_start_time: 1_000,
+            gpu_render_end_time: 20_000,
+            gpu_active_render_time_us: active_us,
+            gpu_frame_time_us: frame_us,
+            ..Default::default()
+        };
+        let completed = report(4, 6_000, 10_000);
+        let reports = [
+            completed,
+            report(3, 4_000, 8_000),
+            completed,
+            report(2, 1_000, 2_000),
+            report(5, 0, 10_000),
+            report(6, 6_000, 0),
+            abi::ReflexReport { gpu_render_end_time: 0, ..report(7, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_start_time: 0, ..report(8, 6_000, 10_000) },
+            abi::ReflexReport { gpu_render_end_time: 999, ..report(9, 6_000, 10_000) },
+            report(0, 6_000, 10_000),
+        ];
+        assert_eq!(reflex_gpu_times(&reports, 2), Some((4, 2, 5.0, 9.0)));
+        assert_eq!(reflex_gpu_times(&reports, 4), None, "old samples and unavailable fields must not look like zero GPU time");
+        assert_eq!(reflex_gpu_times(&[report(5, 6_000, 10_000)], 4), Some((5, 1, 6.0, 10.0)));
+        assert_eq!(reflex_gpu_times(&[], 0), None);
+    }
 
     #[test]
     fn backend_variable_asks_streamline_only_by_its_names() {
