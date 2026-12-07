@@ -298,7 +298,7 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
         feed.drain(&unfinished, Vec::new(), 0);
         // Under the one lock, beside the feed: what each place must hold at
         // least, the title's bytes when it was queued.
-        let locked = Mutex::new((feed, Vec::<Vec<u8>>::new()));
+        let locked = Mutex::new((feed, Vec::<(usize, Vec<u8>)>::new()));
         let (writing, late) = (AtomicUsize::new(THREADS), AtomicUsize::new(0));
         let mut over = false;
         let mut card = vec![0u8; BYTES];
@@ -323,7 +323,7 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                         let mut held = locked.lock().unwrap();
                         let (feed, least) = &mut *held;
                         let owed = queue(feed, title, from, to, None).ok().unwrap();
-                        least.push(title[from..to].iter().map(|b| b.load(SeqCst)).collect());
+                        least.push((from, title[from..to].iter().map(|b| b.load(SeqCst)).collect()));
                         let taking = unfinished.begin(feed, owed);
                         drop(held);
                         match random(8) {
@@ -353,14 +353,26 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                 let mut held = locked.lock().unwrap();
                 let (feed, least) = &mut *held;
                 let queued = feed.drain(&unfinished, Vec::new(), 0);
-                let least = std::mem::take(least);
-                assert_eq!(queued.len(), least.len());
-                places += queued.len();
-                for (q, least) in queued.iter().zip(&least) {
+                let mut least = std::mem::take(least).into_iter();
+                for q in &queued {
                     let bytes = sent(&upload, q);
-                    assert!(bytes.iter().zip(least).all(|(b, l)| b >= l), "a write announced before its place is missing");
+                    // One queued copy may represent several contiguous staging cuts.
+                    let mut offset = 0;
+                    for _ in 0..q.pieces {
+                        let (from, expected) = least.next().expect("unexpected queued piece");
+                        assert_eq!(q.at as usize + offset, from);
+                        let end = offset + expected.len();
+                        assert!(
+                            bytes[offset..end].iter().zip(&expected).all(|(b, l)| b >= l),
+                            "a write announced before its place is missing"
+                        );
+                        offset = end;
+                        places += 1;
+                    }
+                    assert_eq!(offset, bytes.len());
                     card[q.at as usize..][..bytes.len()].copy_from_slice(&bytes);
                 }
+                assert!(least.next().is_none(), "an announced place is missing");
                 drop(held);
                 std::thread::yield_now();
             }
