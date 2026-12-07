@@ -114,6 +114,8 @@
         "look.start.advisor.label": "启动提示",
         "look.start.card_budget.about": "层所依据的显卡内存（低于系统报告值时）。",
         "look.start.card_budget.label": "显存上限",
+        "look.start.low_vram_strategy.about": "默认：上游内存分配与回收策略。DelusionFix：其低显存分配与快速回收。mem-only：#393 分配与回收。extreme：#393 分配与 DelusionFix 回收。所有选项均使用 #1017 五级纹理内存池。重启后生效。",
+        "look.start.low_vram_strategy.label": "低显存策略",
         "look.start.controls.about": "兼容层使用的输入设备：自动（手柄与键鼠同时可用）、仅键盘和鼠标，或仅手柄。下次启动生效。",
         "look.start.controls.label": "输入模式",
         "look.start.display_mode.about": "窗口或无边框全屏，立即生效且每次启动时生效。游戏中也可用 Alt+Enter 切换。",

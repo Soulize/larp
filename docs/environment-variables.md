@@ -144,9 +144,33 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RESIDENCY_PRIORITY` | `0`, `off`, `false`, `no` to disable (takes effect on restart) | on | Sets tiered WDDM residency priorities (`ID3D12Device1::SetResidencyPriority`): `HIGH` for committed render targets, depth-stencil buffers, frame-generation/sharpening surfaces, and alias-pool heaps; elevated (`NORMAL`–`HIGH` midpoint) for committed UAV textures, shader-writable card buffers, and CPU-visible VRAM (`GPU_UPLOAD` / NVAPI CVV); untouched `NORMAL` for read-only streamed textures; `LOW` for system-memory upload/read-back/shared heaps so WDDM evicts cold textures and staging memory before hot frame targets on 6–12 GiB GPUs. |
 | `LARP_AUDIO_LOCK` | `1` to enable, `0`/`off` to disable | off | Locks APU heap pages (XMA input and rings) in the process's working set, up to 1 GiB, so a long session that has paged most of larp's committed memory out does not make a burst of new voices wait on those pages and miss the mixer's deadline. |
 | `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`; large shaders (`>150 KiB`, e.g. `191ecaed66eea3b1`) remain serialized to bound peak compiler memory. |
+| `LARP_LOW_VRAM_STRATEGY` | `default`, `delusionfix`, `mem-only`, `extreme` (case-insensitive) | `default` | Selects allocation and reclamation strategy at startup. F10 → Memory → Low VRAM strategy saves `low_vram_strategy` in `menu_style.ini`; an explicit environment value wins. Restart to apply. All strategies retain #1017's five-tier adaptive D3D12MA pools and existing texture-pool overrides. See the strategy table below. |
 | `LARP_TEX_BLOCK_MB` | `<8..256>` | `32` when DXGI local budget `<= 8 GiB`, `64` above | Overrides the top-tier D3D12MA texture pool block size in MiB (`tiny = block/4`, `med/large = block/2`, `xlarge/RT = block`). |
 | `LARP_MEM_LOG` | `0`, `1` | `0` (off) | Emits the full `hostmem` / `cardmem` VRAM breakdown at `INFO` level every 10 seconds (and immediately on DXGI budget overrun) in release builds without `diagnostics` overhead. |
 | `LARP_FSR_AUTO_EXPOSURE` | `0`, `off`, `false`, `no` to disable | title / FSR default | Experimental AMD FSR-only override: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` when creating the FSR context. Unset preserves the title's flags. Ignored by DLSS and DittoSR. |
 | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in bounded per-thread cache (up to 16,384 entries/thread) for canonicalized `(address, desc)` lookups in `resource::texture_at`, avoiding `PLACED_TEXTURES` mutex contention on repeated draws (`PLACED_TEXTURES` is append-only for process lifetime). Trades small per-thread RAM (~1 MiB worst case per recording thread) for lower lock contention; tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090 (not yet measured in isolation on native Windows D3D12, AMD, or Intel). |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
+
+### Low VRAM strategies
+
+The effective budget is the lower of the DXGI local budget and an explicit card budget. The DelusionFix allocation profile activates below 10 GiB (latched at the first available budget); the #393 allocation profile activates at or below 8 GiB (or an explicitly requested budget at that boundary if DXGI figures are unavailable). The default profile retains upstream allocation and reclamation behavior, including already-integrated fixes.
+
+| Setting (when the low-budget profile is active) | default | delusionfix | mem-only | extreme |
+|---|---:|---:|---:|---:|
+| Optional VRAM placement threshold | 80% | 50% | 60% | 60% |
+| Carded-copy min / cap (MiB) | 1 / 1024 | 1 / 384 | 4 / 256 | 4 / 256 |
+| Mapped-window cap (MiB) | 4096 | 768 | 192 | 192 |
+| Bind scratch spare cap (MiB) | 128 | 128 | 32 | 32 |
+| Bind scratch subject to placement threshold | no | yes | no | no |
+| Loose-window grid (MiB) | 4 | 1 | 4 | 4 |
+| Card buffer heap (MiB) | 128 | 128 | 64 | 64 |
+| Separate sparse-tile card heap | no | no | yes | yes |
+| Empty card heaps retained below target | one per kind | one per kind | zero on tight budget | one per kind |
+| Empty card heaps retained above target | one per kind | zero | zero | zero |
+| Alias pool auto-share below | 10 GiB | 12 GiB | 10 GiB | 10 GiB |
+| Loose-window idle eviction under pressure | 2 s (card-backed) | 0.5 s above target; 1.5 s above 75% budget on low VRAM | 2 s (card-backed) | same as delusionfix |
+| Sparse tile idle timeout | 2 s | 250 ms on low VRAM or above target, with 500 ms batching or 64 idle entries | 2 s | same as delusionfix |
+| Kept mip cache default | target / 24 (128–512 MiB) | 512 MiB on low VRAM, otherwise 1024 MiB | target / 24 (128–512 MiB) | same as delusionfix |
+
+The #393 allocation modes keep sparse-tile pools separate even above the tight-budget boundary. DelusionFix reclamation applies its pressure rules independently of the allocation profile; the below-10-GiB test applies to its low-budget reclamation rules. Existing explicit `LARP_ALIAS_SHARE`, `LARP_KEPT_MIPS_MB`, and `LARP_TEX_BLOCK_MB` overrides retain precedence. The 64 MiB snapshot-pool cap and 5 s staging arena reclamation already present in the baseline are shared. The placement percentage gates optional new copies; it is not a total VRAM cap.

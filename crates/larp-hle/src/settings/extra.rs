@@ -78,6 +78,12 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
     Start {
+        key: "low_vram_strategy",
+        store: Store::Menu,
+        values: &[("default", "menu.value.default"), ("delusionfix", "DelusionFix"), ("mem-only", "mem-only"), ("extreme", "extreme")],
+        first: Some("LARP_LOW_VRAM_STRATEGY"),
+    },
+    Start {
         key: "pipeline_wait_ms",
         store: Store::Menu,
         values: &[
@@ -279,7 +285,7 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
 
 /// Startup settings whose defaults are applied even when no menu file exists.
 const START_DEFAULT_KEYS: &[&str] = &[
-    "mfg_unlocker", "fg_backend", "hdr", "pipeline_wait_ms", "dstorage_io", "dstorage_workers",
+    "mfg_unlocker", "fg_backend", "hdr", "pipeline_wait_ms", "dstorage_io", "dstorage_workers", "low_vram_strategy",
 ];
 
 pub(super) fn has_start_default(i: usize) -> bool {
@@ -298,6 +304,7 @@ fn start_env(o: &Start) -> Option<String> {
 fn env_choice(o: &Start, raw: &str) -> String {
     match o.key {
         "hdr" => (if raw.trim() == "1" { "1" } else { "0" }).to_owned(),
+        "low_vram_strategy" => larp_gpu::cardmem::LowVramStrategy::parse(raw).as_str().to_owned(),
         "mfg_unlocker" => {
             (if matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on") {
                 "1"
@@ -310,6 +317,9 @@ fn env_choice(o: &Start, raw: &str) -> String {
 }
 
 fn configured_value(o: &Start, kept: Option<&str>) -> &'static str {
+    if o.key == "low_vram_strategy" {
+        return larp_gpu::cardmem::LowVramStrategy::parse(kept.unwrap_or_default()).as_str();
+    }
     o.values.iter()
         .find(|(value, _)| kept == Some(*value))
         .unwrap_or(&o.values[0]).0
@@ -353,6 +363,10 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
+    if o.key == "low_vram_strategy" {
+        let kept = configured_value(o, kept.as_deref());
+        return o.values.iter().position(|(v, _)| *v == kept).unwrap_or(0);
+    }
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
@@ -680,6 +694,7 @@ mod tests {
             ("mfg_unlocker", "1", "0"),
             ("fg_backend", "streamline", "ngx"),
             ("hdr", "0", "1"),
+            ("low_vram_strategy", "default", "extreme"),
             ("pipeline_wait_ms", "8", "0"),
             ("dstorage_io", "handles", "direct"),
             ("dstorage_workers", "auto", "12"),
@@ -688,6 +703,20 @@ mod tests {
             assert!(has_start_default(i));
             assert_eq!(configured_value(&STARTS[i], None), default);
             assert_eq!(configured_value(&STARTS[i], Some(alternative)), alternative);
+        }
+    }
+
+    #[test]
+    fn low_vram_strategy_has_four_persisted_choices_and_normalizes_environment_values() {
+        let i = start("low_vram_strategy").unwrap();
+        let option = &STARTS[i];
+        assert!(has_start_default(i));
+        assert_eq!(option.first, Some("LARP_LOW_VRAM_STRATEGY"));
+        assert_eq!(option.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["default", "delusionfix", "mem-only", "extreme"]);
+        assert_eq!(configured_value(option, None), "default");
+        for (raw, expected) in [("Default", "default"), ("DelusionFix", "delusionfix"), ("mem-only", "mem-only"), ("extreme", "extreme"), ("invalid", "default")] {
+            assert_eq!(configured_value(option, Some(raw)), expected);
+            assert_eq!(env_choice(option, raw), expected);
         }
     }
 

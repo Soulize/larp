@@ -164,6 +164,9 @@ fn look() -> (Option<Figures>, u64) {
         system,
         used,
     });
+    // Publish a single pressure snapshot for heap releases, which can run
+    // from COM destruction and must not re-enter the host or this lock.
+    HEAP_PRESSURE.store(pressure_flags(l.figures), Relaxed);
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -235,13 +238,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
+/// under the selected allocation policy's share of the budget. Copies are
+/// made as the world loads, before its textures and targets are on the card.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let limit = allocation_policy_for(strategy(), Some(f)).place_limit(f.budget);
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -265,7 +269,7 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < strategy().share_under())),
     })
 }
 
@@ -274,6 +278,260 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
+const TIGHT_BUDGET: u64 = 8 << 30;
+const DELUSION_BUDGET: u64 = 10 << 30;
+
+/// Startup memory strategy. Texture-pool allocation remains independent:
+/// texheap and D3D12MA always use the existing five-tier #1017 allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LowVramStrategy {
+    Default,
+    DelusionFix,
+    MemOnly,
+    Extreme,
+}
+
+impl LowVramStrategy {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "delusionfix" => Self::DelusionFix,
+            "mem-only" => Self::MemOnly,
+            "extreme" => Self::Extreme,
+            _ => Self::Default,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::DelusionFix => "delusionfix",
+            Self::MemOnly => "mem-only",
+            Self::Extreme => "extreme",
+        }
+    }
+
+    pub(crate) fn delusion_recovery(self) -> bool {
+        matches!(self, Self::DelusionFix | Self::Extreme)
+    }
+
+    pub(crate) fn separates_card_tiles(self) -> bool {
+        matches!(self, Self::MemOnly | Self::Extreme)
+    }
+
+    fn share_under(self) -> u64 {
+        if self == Self::DelusionFix { 12 << 30 } else { SHARE_UNDER }
+    }
+}
+
+pub(crate) fn strategy() -> LowVramStrategy {
+    static STRATEGY: std::sync::OnceLock<LowVramStrategy> = std::sync::OnceLock::new();
+    *STRATEGY.get_or_init(|| {
+        let selected = LowVramStrategy::parse(&std::env::var("LARP_LOW_VRAM_STRATEGY").unwrap_or_default());
+        tracing::info!(strategy = selected.as_str(), "VRAM allocation and reclamation strategy");
+        selected
+    })
+}
+
+/// The allocation profiles, separate from reclamation so Extreme can use
+/// #393 allocation with DelusionFix eviction timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AllocationPolicy {
+    Default,
+    DelusionFix,
+    Tight,
+}
+
+impl AllocationPolicy {
+    fn place_limit(self, budget: u64) -> u64 {
+        match self {
+            Self::Default => budget / 10 * 8,
+            Self::DelusionFix => budget / 2,
+            Self::Tight => budget / 10 * 6,
+        }
+    }
+}
+
+fn tight_budget(budget: Option<u64>, asked: u64) -> bool {
+    budget.map_or(asked != 0 && asked <= TIGHT_BUDGET, |b| b <= TIGHT_BUDGET)
+}
+
+/// DelusionFix uses the first available effective budget for the run.
+fn delusion_low(figures: Option<Figures>) -> bool {
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    match LOW.get() {
+        Some(&low) => low,
+        None => figures.is_some_and(|f| *LOW.get_or_init(|| f.budget < DELUSION_BUDGET)),
+    }
+}
+
+fn select_allocation(strategy: LowVramStrategy, tight: bool, delusion_low: bool) -> AllocationPolicy {
+    match strategy {
+        LowVramStrategy::DelusionFix if delusion_low => AllocationPolicy::DelusionFix,
+        LowVramStrategy::MemOnly | LowVramStrategy::Extreme if tight => AllocationPolicy::Tight,
+        _ => AllocationPolicy::Default,
+    }
+}
+
+fn allocation_policy_for(selected: LowVramStrategy, figures: Option<Figures>) -> AllocationPolicy {
+    let tight = tight_budget(figures.map(|f| f.budget), ASKED.load(Relaxed));
+    let low = selected == LowVramStrategy::DelusionFix && delusion_low(figures);
+    select_allocation(selected, tight, low)
+}
+
+pub(crate) fn allocation_policy() -> AllocationPolicy {
+    let selected = strategy();
+    if selected == LowVramStrategy::Default {
+        return AllocationPolicy::Default;
+    }
+    allocation_policy_for(selected, figures())
+}
+
+const PRESSURE_KNOWN: u64 = 1;
+const PRESSURE_TIGHT: u64 = 2;
+const PRESSURE_OVER: u64 = 4;
+static HEAP_PRESSURE: AtomicU64 = AtomicU64::new(0);
+
+fn pressure_flags(figures: Option<Figures>) -> u64 {
+    figures.map_or(0, |f| {
+        PRESSURE_KNOWN
+            | if f.budget <= TIGHT_BUDGET { PRESSURE_TIGHT } else { 0 }
+            | if f.used > f.target() { PRESSURE_OVER } else { 0 }
+    })
+}
+
+fn releases_empty_card_heap(selected: LowVramStrategy, flags: u64, asked: u64) -> bool {
+    let over = flags & PRESSURE_OVER != 0;
+    let tight = if flags & PRESSURE_KNOWN != 0 {
+        flags & PRESSURE_TIGHT != 0
+    } else {
+        tight_budget(None, asked)
+    };
+    match selected {
+        LowVramStrategy::Default => false,
+        LowVramStrategy::MemOnly => tight || over,
+        LowVramStrategy::DelusionFix | LowVramStrategy::Extreme => over,
+    }
+}
+
+pub(crate) fn release_empty_card_heap() -> bool {
+    releases_empty_card_heap(strategy(), HEAP_PRESSURE.load(Relaxed), ASKED.load(Relaxed))
+}
+
+/// Idle limits for system-memory and card-backed loose windows, in ms.
+fn window_idle_limits(selected: LowVramStrategy, figures: Option<Figures>, low: bool, ram_idle: u64) -> (u64, u64) {
+    if selected.delusion_recovery() {
+        let idle = if figures.is_some_and(|f| f.used > f.target()) {
+            ram_idle.min(500)
+        } else if low && figures.is_some_and(|f| f.used > f.budget * 3 / 4) {
+            ram_idle.min(1_500)
+        } else {
+            ram_idle
+        };
+        (idle, idle)
+    } else {
+        let card_idle = if figures.is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target()) {
+            ram_idle.min(2_000)
+        } else {
+            ram_idle
+        };
+        (ram_idle, card_idle)
+    }
+}
+
+pub(crate) fn window_idle_ms(ram_idle: u64) -> (u64, u64) {
+    let selected = strategy();
+    let f = figures();
+    let low = selected.delusion_recovery() && delusion_low(f);
+    window_idle_limits(selected, f, low, ram_idle)
+}
+
+fn sparse_idle_limit(selected: LowVramStrategy, figures: Option<Figures>, low: bool, baseline: u64) -> u64 {
+    if selected.delusion_recovery() && (low || figures.is_some_and(|f| f.used > f.target())) {
+        250_000
+    } else {
+        baseline
+    }
+}
+
+pub(crate) fn sparse_idle_us(baseline: u64) -> u64 {
+    let selected = strategy();
+    if !selected.delusion_recovery() {
+        return baseline;
+    }
+    let f = figures();
+    sparse_idle_limit(selected, f, delusion_low(f), baseline)
+}
+
+pub(crate) fn delusion_mip_cap(figures: Figures) -> Option<u64> {
+    strategy().delusion_recovery().then(|| {
+        if delusion_low(Some(figures)) { 512 << 20 } else { 1024 << 20 }
+    })
+}
+
+#[cfg(test)]
+mod low_vram_strategy_tests {
+    use super::*;
+
+    fn figures(budget: u64, used: u64) -> Figures {
+        Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn four_strategies_select_their_own_allocation_and_reclamation() {
+        use AllocationPolicy as A;
+        use LowVramStrategy as S;
+        let budget = 7200 << 20;
+        for (text, strategy, allocation, percent, separate, recovery, share) in [
+            ("default", S::Default, A::Default, 80, false, false, 10),
+            ("DelusionFix", S::DelusionFix, A::DelusionFix, 50, false, true, 12),
+            ("mem-only", S::MemOnly, A::Tight, 60, true, false, 10),
+            ("extreme", S::Extreme, A::Tight, 60, true, true, 10),
+        ] {
+            assert_eq!(S::parse(text), strategy);
+            assert_eq!(S::parse(strategy.as_str()), strategy);
+            assert_eq!(select_allocation(strategy, true, true), allocation);
+            assert_eq!(allocation.place_limit(budget), budget / 100 * percent);
+            assert_eq!(strategy.separates_card_tiles(), separate);
+            assert_eq!(strategy.delusion_recovery(), recovery);
+            assert_eq!(strategy.share_under(), share << 30);
+        }
+        assert_eq!(S::parse("invalid"), S::Default);
+        assert_eq!(S::parse("  DELUSIONFIX  "), S::DelusionFix);
+        assert_eq!(select_allocation(S::MemOnly, false, true), A::Default);
+        assert_eq!(select_allocation(S::Extreme, false, true), A::Default);
+        assert_eq!(select_allocation(S::DelusionFix, false, false), A::Default);
+        assert!(tight_budget(Some(TIGHT_BUDGET), 0));
+        assert!(!tight_budget(Some(TIGHT_BUDGET + 1), TIGHT_BUDGET));
+        assert!(tight_budget(None, TIGHT_BUDGET));
+        assert!(!tight_budget(None, 0));
+    }
+
+    #[test]
+    fn eviction_timing_and_empty_heaps_follow_the_reclamation_profile() {
+        use LowVramStrategy as S;
+        let budget = 8 << 30;
+        let normal = figures(budget, budget / 2);
+        let busy = figures(budget, budget * 4 / 5);
+        let over = figures(budget, budget);
+        for selected in [S::Default, S::MemOnly] {
+            assert_eq!(window_idle_limits(selected, Some(over), true, 10_000), (10_000, 2_000));
+            assert_eq!(sparse_idle_limit(selected, Some(over), true, 2_000_000), 2_000_000);
+        }
+        for selected in [S::DelusionFix, S::Extreme] {
+            assert_eq!(window_idle_limits(selected, Some(normal), true, 10_000), (10_000, 10_000));
+            assert_eq!(window_idle_limits(selected, Some(busy), true, 10_000), (1_500, 1_500));
+            assert_eq!(window_idle_limits(selected, Some(over), true, 10_000), (500, 500));
+            assert_eq!(sparse_idle_limit(selected, Some(normal), true, 2_000_000), 250_000);
+            assert_eq!(sparse_idle_limit(selected, Some(normal), false, 2_000_000), 2_000_000);
+            assert_eq!(sparse_idle_limit(selected, Some(over), false, 2_000_000), 250_000);
+            assert!(!releases_empty_card_heap(selected, pressure_flags(Some(normal)), 0));
+            assert!(releases_empty_card_heap(selected, pressure_flags(Some(over)), 0));
+        }
+        assert!(releases_empty_card_heap(S::MemOnly, pressure_flags(Some(normal)), 0));
+        assert!(releases_empty_card_heap(S::MemOnly, 0, TIGHT_BUDGET));
+        assert!(!releases_empty_card_heap(S::Default, pressure_flags(Some(over)), 0));
+    }
+}
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);

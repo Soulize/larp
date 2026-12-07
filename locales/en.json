@@ -111,6 +111,8 @@
         "look.start.advisor.label": "Start-up advice",
         "look.start.card_budget.about": "The card memory the layer goes by, where it is lower than the system’s.",
         "look.start.card_budget.label": "VRAM limit",
+        "look.start.low_vram_strategy.about": "Default: upstream allocation and reclamation. DelusionFix: its low-VRAM allocation and faster reclamation. mem-only: #393 allocation and reclamation. extreme: #393 allocation with DelusionFix reclamation. All retain the five-tier #1017 texture pools. Restart to apply.",
+        "look.start.low_vram_strategy.label": "Low VRAM strategy",
         "look.start.controls.about": "Which input devices the layer uses: Auto (both gamepad and keyboard/mouse work together), Keyboard & Mouse only, or Gamepad only. Takes effect at the next start.",
         "look.start.controls.label": "Input mode",
         "look.start.display_mode.about": "Window or borderless full screen, at once and at every start. Alt+Enter also switches it while playing.",

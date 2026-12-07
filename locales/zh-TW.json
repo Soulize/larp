@@ -113,6 +113,8 @@
         "look.start.advisor.label": "啟動提示",
         "look.start.card_budget.about": "層所依據的顯示卡記憶體（低於系統回報值時）。",
         "look.start.card_budget.label": "顯示記憶體上限",
+        "look.start.low_vram_strategy.about": "預設：上游記憶體分配與回收策略。DelusionFix：其低顯示記憶體分配與快速回收。mem-only：#393 分配與回收。extreme：#393 分配與 DelusionFix 回收。所有選項均使用 #1017 五級紋理記憶體池。重新啟動後生效。",
+        "look.start.low_vram_strategy.label": "低顯示記憶體策略",
         "look.start.controls.about": "相容層使用的輸入裝置：自動（手把與鍵鼠同時可用）、僅鍵盤與滑鼠，或僅手把。下次啟動生效。",
         "look.start.controls.label": "輸入模式",
         "look.start.display_mode.about": "視窗或無邊框全螢幕，立即生效且每次啟動時生效。遊戲中也可用 Alt+Enter 切換。",
