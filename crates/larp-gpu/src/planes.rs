@@ -193,14 +193,64 @@ pub(crate) struct Plane<'a> {
 
 impl Plane<'_> {
     fn color_space(self, output_space: u32) -> u32 {
-        match self.color_space {
-            Some(space @ (0 | 1 | 12)) => space,
-            _ if output_space == 0 => 0,
-            _ if self.format == DXGI_FORMAT_R10G10B10A2_UNORM => 12,
-            _ if matches!(self.format.0, 10 | 26 | 67) => 1,
-            _ => 0,
-        }
+        source_color_space(self.format, self.color_space, output_space)
     }
+}
+
+fn source_color_space(format: DXGI_FORMAT, color_space: Option<u32>, output_space: u32) -> u32 {
+    match color_space {
+        Some(space @ (0 | 1 | 12)) => space,
+        _ if output_space == 0 => 0,
+        _ if format == DXGI_FORMAT_R10G10B10A2_UNORM => 12,
+        _ if matches!(format.0, 10 | 26 | 67) => 1,
+        _ => 0,
+    }
+}
+
+/// A HUD-free source can be tagged directly only if composition leaves
+/// its geometry, encoding and exposure unchanged. Require a typed resource,
+/// not just a compatible SRV or a member of the swap chain's format family.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn hudless_matches_output(
+    desc: &D3D12_RESOURCE_DESC,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    placement: Placement,
+    input_color_space: Option<u32>,
+    output_color_space: DXGI_COLOR_SPACE_TYPE,
+    exposure: f32,
+    adjusted_viewport: bool,
+) -> bool {
+    let space = output_color_space.0 as u32;
+    let supported = match space {
+        0 => matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM),
+        1 => format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+        12 => format == DXGI_FORMAT_R10G10B10A2_UNORM,
+        _ => false,
+    };
+    supported
+        && !size.contains(&0)
+        && desc.Width == u64::from(size[0])
+        && desc.Height == size[1]
+        && desc.MipLevels == 1
+        && desc.Format == format
+        && view(desc) == Some(format)
+        && placement.is_whole(desc.Width, desc.Height)
+        && source_color_space(format, input_color_space, space) == space
+        && exposure == 0.0
+        && !adjusted_viewport
+}
+
+/// Present command-list slots may be reused while active. Once their GPU
+/// submissions finish, two seconds of inactivity allows them to be removed.
+pub(crate) const CACHE_IDLE_MS: u64 = 2_000;
+
+pub(crate) fn idle_slot(sent: u64, finished: u64, last_used_ms: u64, now_ms: u64) -> bool {
+    sent <= finished && now_ms.saturating_sub(last_used_ms) >= CACHE_IDLE_MS
+}
+
+fn scratch_targets(overlays: usize) -> usize {
+    overlays.saturating_sub(1).min(2)
 }
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
@@ -415,7 +465,8 @@ impl Composer {
         }
         // Two-plane presents draw directly. Extra overlays use at most two
         // floating-point targets, alternating without sampling the destination.
-        let targets = overlays.saturating_sub(1).min(2);
+        let targets = scratch_targets(overlays);
+        self.scratch.truncate(targets);
         while self.scratch.len() < targets {
             let mut texture = None;
             // SAFETY: a fresh single-sample render target of the output size.
@@ -444,8 +495,20 @@ impl Composer {
         Ok(())
     }
 
+    /// Release references and surplus FP16 targets once the GPU submission
+    /// completes, including when the next frame does not need composition.
+    pub(crate) fn trim_completed(&mut self, size: [u32; 2], overlays: usize) {
+        self.sources.clear();
+        if self.size != size {
+            self.scratch.clear();
+            self.size = size;
+        } else {
+            self.scratch.truncate(scratch_targets(overlays));
+        }
+    }
+
     /// Compose readable source planes into `back`, already in render-target
-    /// state. The slot retains its sources until its next completed reuse.
+    /// state. The slot retains its sources until its GPU submission completes.
     /// A failed allocation or pipeline returns false before recording any draw.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
@@ -664,6 +727,50 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hudless_reuse_requires_identical_output() {
+        let size = [2560, 1440];
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let whole = Placement::WHOLE;
+        let matches = |desc: &D3D12_RESOURCE_DESC, placement, source, exposure, aspect| {
+            hudless_matches_output(desc, size, DXGI_FORMAT_R10G10B10A2_UNORM, placement, source, pq, exposure, aspect)
+        };
+        assert!(matches(&desc, whole, Some(12), 0.0, false));
+        assert!(matches(&desc, whole, None, 0.0, false));
+        assert!(!matches(&desc, whole, Some(0), 0.0, false));
+        assert!(!matches(&desc, whole, Some(12), 0.5, false));
+        assert!(!matches(&desc, whole, Some(12), 0.0, true));
+        assert!(!matches(&desc, Placement { source: Some([0, 0, 1280, 720]), ..whole }, Some(12), 0.0, false));
+        desc.Width = 3840;
+        assert!(!matches(&desc, whole, Some(12), 0.0, false));
+        desc.Width = u64::from(size[0]);
+        desc.Format = DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        assert!(!matches(&desc, whole, Some(12), 0.0, false));
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        assert!(hudless_matches_output(&desc, size, desc.Format, whole, Some(1), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 0.0, false));
+        desc.MipLevels = 2;
+        assert!(!hudless_matches_output(&desc, size, desc.Format, whole, Some(1), DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, 0.0, false));
+    }
+
+    #[test]
+    fn idle_slots_and_scratch_targets_follow_fence_and_overlay_count() {
+        assert!(!idle_slot(8, 7, 0, CACHE_IDLE_MS * 2));
+        assert!(!idle_slot(8, 8, 0, CACHE_IDLE_MS - 1));
+        assert!(idle_slot(8, 8, 0, CACHE_IDLE_MS));
+        assert!(!idle_slot(8, 8, 100, 99));
+        assert_eq!([0, 1, 2, 3, 4, 10].map(scratch_targets), [0, 0, 1, 2, 2, 2]);
+    }
 
     #[test]
     fn present_compositor_shaders_compile() {
