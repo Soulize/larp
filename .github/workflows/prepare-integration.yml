@@ -13,7 +13,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          status=$(gh run view 47735957986 --repo "$GITHUB_REPOSITORY" --json status --jq .status)
+          status=$(gh run view 47736747479 --repo "$GITHUB_REPOSITORY" --json status --jq .status)
           if [ "$status" != completed ]; then
-            gh run cancel 47735957986 --repo "$GITHUB_REPOSITORY"
+            gh run cancel 47736747479 --repo "$GITHUB_REPOSITORY"
           fi
