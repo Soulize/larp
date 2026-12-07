@@ -135,8 +135,7 @@ fn session(t: u32) -> u32 {
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
-/// then count only the title's).
+/// AMD's (one added to each), and whether the active backend is Streamline.
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
@@ -429,9 +428,9 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let each = crate::dlssfg::generated_each().max(crate::slfg::generated_each());
+            let (times, _, _, _) = super::generation();
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if times > 1 && t1 > t0 => {
                     Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
                 _ => None,

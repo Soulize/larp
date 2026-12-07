@@ -317,11 +317,15 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
 #[test]
 fn queue_budget_allows_oversized_empty_blob_rejects_when_full_and_recovers() {
     let budget = QueueBudget::new(1024);
+    assert!(budget.has_room());
     let oversized = budget.reserve(4096).unwrap();
+    assert!(!budget.has_room());
     assert!(budget.reserve(1).is_none());
     drop(oversized);
+    assert!(budget.has_room());
     let first = budget.reserve(512).unwrap();
     let second = budget.reserve(512).unwrap();
+    assert!(!budget.has_room());
     assert!(budget.reserve(1).is_none());
     drop(first);
     assert!(budget.reserve(256).is_some());
@@ -336,11 +340,14 @@ fn blobs_skip_persistence_without_blocking_when_budget_is_saturated() {
     let budget = QueueBudget::new(1024);
     let _full = budget.reserve(1024).unwrap();
     let blob: Arc<[u8]> = Arc::from(BLOB_A);
+    let dropped = COUNTS.dropped.load(Relaxed);
     assert!(!keep_with_budget(&store, &budget, PSO, blob.clone(), false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), dropped + 1);
     assert!(!entry(&store).exists());
     assert!(store.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     let mem_only = Store::new(&scratch.0, Scope::NativeWindows(None));
     assert!(keep_with_budget(&mem_only, &budget, PSO, blob, false));
+    assert_eq!(COUNTS.dropped.load(Relaxed), dropped + 1);
     assert!(mem_only.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(PSO));
 }
 

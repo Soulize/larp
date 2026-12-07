@@ -1130,7 +1130,7 @@ pub(crate) fn deactivate() {
 /// Frames shown for each of the title's, as DLSS-G last said (1: none
 /// generated).
 pub fn shown_per_frame() -> u32 {
-    if live() { FG_PER.load(Relaxed) } else { 1 }
+    if live() { FG_PER.load(Relaxed).max(1) } else { 1 }
 }
 
 /// For the layer's menu: what Streamline does, or why it does not.
