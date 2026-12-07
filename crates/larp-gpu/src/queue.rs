@@ -331,10 +331,6 @@ fn submit_cut(this: This, lists: &[This]) {
         // (one run: 3,143 of 15,942 tables refused in one frame).
         crate::list::tables_done(&lists[..first]);
     }
-    // An upscaler dispatch among them is the one the next present's frame
-    // generation goes by, whether its list runs now or is held at a wait:
-    // the present runs what the queues still hold before it shows anything.
-    crate::dlssfg::submitted(lists);
     if first < lists.len() {
         let parts = crate::list::detach_parts(&lists[first..]);
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -1270,7 +1266,7 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
-        let reflex = crate::reflex::present_begin();
+        let reflex = crate::reflex::present_frame();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
