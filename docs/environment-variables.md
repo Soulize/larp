@@ -15,6 +15,12 @@
 
 ---
 
+### Streaming budget and long-session stability
+
+Keep `stream_budget = default` in `options.ini` for both Xbox Series S (XSS) and Xbox Series X (XSX), select Default for Stream budget in F10 → Memory, and omit `--stream-budget` when launching directly. A custom streaming budget can cause an internal game hang after extended play, leaving interactions unresponsive and textures blurred.
+
+On the reference RTX 4070 Laptop GPU (8 GB VRAM), `low_vram_strategy = delusionfix` together with the default streaming budget has sustained extended gameplay without VRAM exhaustion while maintaining normal texture quality. Select DelusionFix in F10 → Memory → Low VRAM strategy and restart.
+
 ## 2. Environment Variables (`LARP_*`)
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
@@ -163,6 +169,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 
 ### Low VRAM strategies
+
+For the reference 8 GB GPU, use `delusionfix` (`LARP_LOW_VRAM_STRATEGY=delusionfix`) with the default streaming budget for long-session stability and normal texture quality.
 
 The effective budget is the lower of the DXGI local budget and an explicit card budget. The DelusionFix allocation profile activates below 10 GiB (latched at the first available budget); the #393 allocation profile activates at or below 8 GiB (or an explicitly requested budget at that boundary if DXGI figures are unavailable). The default profile retains upstream allocation and reclamation behavior, including already-integrated fixes.
 
