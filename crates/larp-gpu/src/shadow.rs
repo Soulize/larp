@@ -3410,23 +3410,153 @@ struct Entry {
     object: Option<Arc<crate::bufobj::Object>>,
 }
 
-/// Title buffers by (start address, resource), with their copy once made.
+/// Title buffers by (start address, resource), with their copy once made,
+/// plus a lazy max-end segment tree (`BufferIndex`) for O(log n) containment
+/// queries without the `.take(64)` truncation bug on deeply nested buffers.
 /// Read by every lookup ([`find`]) of every recording thread; written where
 /// an entry is registered, removed or reclassed, or its copy is made or let
 /// go.
-static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
+static BUFFERS: RwLock<Buffers> = RwLock::new(Buffers::new());
 
-type Buffers = BTreeMap<(u64, usize), Entry>;
+struct Buffers {
+    map: BTreeMap<(u64, usize), Entry>,
+    index: std::sync::OnceLock<BufferIndex>,
+}
+
+impl Buffers {
+    const fn new() -> Self {
+        Self {
+            map: BTreeMap::new(),
+            index: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn index(&self) -> &BufferIndex {
+        self.index.get_or_init(|| BufferIndex::of(&self.map))
+    }
+}
+
+impl std::ops::Deref for Buffers {
+    type Target = BTreeMap<(u64, usize), Entry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for Buffers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+/// Power-of-two max-end segment tree over `Buffers::map` in sorted key order.
+/// Answers "rightmost buffer starting at or below `address` with `end >= end_req`"
+/// and range-maximum `end` queries in O(log n).
+struct BufferIndex {
+    keys: Vec<(u64, usize)>,
+    ends: Vec<u64>,
+    size: usize,
+}
+
+impl BufferIndex {
+    fn of(map: &BTreeMap<(u64, usize), Entry>) -> Self {
+        let size = map.len().next_power_of_two().max(1);
+        let mut ends = vec![0u64; 2 * size];
+        let mut keys = Vec::with_capacity(map.len());
+        for (at, (key, entry)) in map.iter().enumerate() {
+            keys.push(*key);
+            ends[size + at] = entry.end;
+        }
+        for node in (1..size).rev() {
+            ends[node] = ends[2 * node].max(ends[2 * node + 1]);
+        }
+        Self { keys, ends, size }
+    }
+
+    /// Index in `keys` of the rightmost buffer starting at or below `address`
+    /// whose `end >= end_req`.
+    fn find_index(&self, address: u64, end_req: u64) -> Option<(usize, usize)> {
+        let below = self.keys.partition_point(|key| *key <= (address, usize::MAX));
+        let last = below.checked_sub(1)?;
+        let mut node = self.size + last;
+        if self.ends[node] < end_req {
+            loop {
+                if node == 1 {
+                    return None;
+                }
+                if node & 1 == 1 && self.ends[node - 1] >= end_req {
+                    node -= 1;
+                    break;
+                }
+                node >>= 1;
+            }
+            while node < self.size {
+                node = if self.ends[2 * node + 1] >= end_req {
+                    2 * node + 1
+                } else {
+                    2 * node
+                };
+            }
+        }
+        let idx = node - self.size;
+        (idx < self.keys.len()).then_some((idx, below))
+    }
+
+    /// Maximum `end` over `keys[l..r]` (0 if `l >= r`).
+    fn max_end(&self, mut l: usize, mut r: usize) -> u64 {
+        if l >= r || l >= self.keys.len() {
+            return 0;
+        }
+        r = r.min(self.keys.len());
+        l += self.size;
+        r += self.size;
+        let mut best = 0u64;
+        while l < r {
+            if l & 1 == 1 {
+                best = best.max(self.ends[l]);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                best = best.max(self.ends[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        best
+    }
+
+    fn find(&self, address: u64, end_req: u64) -> Option<(u64, usize)> {
+        let (idx, _) = self.find_index(address, end_req)?;
+        self.keys.get(idx).copied()
+    }
+
+    fn find_span(&self, address: u64, end_req: u64) -> Option<((u64, usize), u64, u64)> {
+        let (holder, below) = self.find_index(address, end_req)?;
+        let from = self.keys[below - 1].0;
+        let passed = self.max_end(holder + 1, below);
+        let until = self.keys.get(below).map_or(u64::MAX, |k| k.0);
+        Some((self.keys[holder], from.max(passed), until))
+    }
+
+    fn meets_range(&self, start: u64, end: u64) -> bool {
+        let below = self.keys.partition_point(|key| key.0 < end);
+        self.max_end(0, below) > start
+    }
+}
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
-    let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
-    // ([`Kept`]) is given no more.
+    // ([`Kept`]) is given no more, and the segment tree index is rebuilt on
+    // the next read.
     OPENED.fetch_add(1, Ordering::Release);
+    map.index = std::sync::OnceLock::new();
     map
 }
 
@@ -3589,7 +3719,7 @@ pub(crate) fn register_object(object: Arc<crate::bufobj::Object>) {
 /// len)`.
 pub(crate) fn meets_registered(start: usize, len: usize) -> bool {
     let (start, end) = (start as u64, (start + len.max(1)) as u64);
-    buffers().range(..(end, 0)).rev().take(256).any(|(_, e)| e.end > start)
+    buffers().index().meets_range(start, end)
 }
 
 fn insert(resource: usize, start: u64, len: u64, class: Registered) {
@@ -4167,10 +4297,10 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
     );
 }
 
-/// The innermost title buffer holding `[address, end)`: as [`lookup`]
-/// finds it, among the 64 that start at or below `address`.
+/// The innermost title buffer holding `[address, end)`, found in O(log n)
+/// via [`BufferIndex`].
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
-    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+    map.index().find(address, end)
 }
 
 /// The outermost registered title buffer of the graphics heap that holds
@@ -4195,20 +4325,7 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
-    let mut from = None;
-    let mut passed = 0;
-    for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
-        let from = *from.get_or_insert(k.0);
-        if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
-        }
-        passed = passed.max(e.end);
-    }
-    None
+    map.index().find_span(address, end)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -5250,5 +5367,102 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod buffer_index_tests {
+    use super::{BufferIndex, Entry};
+    use std::collections::BTreeMap;
+
+    fn entry(end: u64) -> Entry {
+        Entry {
+            end,
+            shadow: None,
+            taken: false,
+            upload: false,
+            object: None,
+        }
+    }
+
+    fn oracle_find(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+        map.range(..=(address, usize::MAX))
+            .rev()
+            .find(|(_, e)| e.end >= end)
+            .map(|(k, _)| *k)
+    }
+
+    fn oracle_find_span(
+        map: &BTreeMap<(u64, usize), Entry>,
+        address: u64,
+        end: u64,
+    ) -> Option<((u64, usize), u64, u64)> {
+        let mut from = None;
+        let mut passed = 0u64;
+        for (k, e) in map.range(..=(address, usize::MAX)).rev() {
+            let from = *from.get_or_insert(k.0);
+            if e.end >= end {
+                let until = map
+                    .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+                    .next()
+                    .map_or(u64::MAX, |(k, _)| k.0);
+                return Some((*k, from.max(passed), until));
+            }
+            passed = passed.max(e.end);
+        }
+        None
+    }
+
+    fn oracle_meets(map: &BTreeMap<(u64, usize), Entry>, start: u64, end: u64) -> bool {
+        map.range(..(end, 0)).any(|(_, e)| e.end > start)
+    }
+
+    #[test]
+    fn finds_enclosing_buffer_past_64_and_256_nested_entries() {
+        let mut map = BTreeMap::new();
+        // Large enclosing buffer [0x1000_0000, 0x2000_0000).
+        map.insert((0x1000_0000, 1), entry(0x2000_0000));
+        // 300 smaller disjoint buffers inside it before the query address.
+        for i in 0..300u64 {
+            let start = 0x1000_1000 + i * 0x1000;
+            map.insert((start, (i + 2) as usize), entry(start + 0x400));
+        }
+        let idx = BufferIndex::of(&map);
+        let addr = 0x1000_1000 + 300 * 0x1000;
+        assert_eq!(idx.find(addr, addr + 0x100), Some((0x1000_0000, 1)));
+        assert_eq!(
+            idx.find_span(addr, addr + 0x100),
+            oracle_find_span(&map, addr, addr + 0x100)
+        );
+        assert!(idx.meets_range(addr, addr + 0x100));
+        assert!(!idx.meets_range(0x2000_0000, 0x2000_1000));
+    }
+
+    #[test]
+    fn segment_tree_matches_full_btreemap_scan_across_random_layouts() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for n in [0usize, 1, 2, 3, 7, 16, 65, 130] {
+            let mut map = BTreeMap::new();
+            for id in 1..=n {
+                let start = (next() % 2000) * 16;
+                let len = (next() % 600 + 1) * 16;
+                map.insert((start, id), entry(start + len));
+            }
+            let idx = BufferIndex::of(&map);
+            for _ in 0..200 {
+                let addr = (next() % 2600) * 8;
+                let end = addr + (next() % 400 + 1) * 8;
+                assert_eq!(idx.find(addr, end), oracle_find(&map, addr, end));
+                assert_eq!(idx.find_span(addr, end), oracle_find_span(&map, addr, end));
+                assert_eq!(idx.meets_range(addr, end), oracle_meets(&map, addr, end));
+            }
+        }
     }
 }
