@@ -1360,6 +1360,10 @@ fn close_lane(id: u64) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    close_lane_on(scheduler, id);
+}
+
+fn close_lane_on(scheduler: &Scheduler, id: u64) {
     let mut lanes = scheduler.lock();
     let Some(shared) = lanes.closed(id) else {
         return;
@@ -1545,17 +1549,19 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 fn queue(this: QueueRef, command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let queue = &unsafe { &*this }.state;
-    let id = queue.id;
-    let shared = &queue.commands;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    queue_on(scheduler, queue.id, &queue.commands, command);
+}
+
+fn queue_on(scheduler: &Scheduler, id: u64, shared: &Unsubmitted, command: Command) {
     let dest = command_destination(&command);
     // The streaming pager must not hand this range out again before the read
     // lands, and it asks as soon as the title enqueues it: index it first
     // (under `destinations` alone, never `lanes`: the enqueue need not wait
     // for the workers). Indexing before the push is what keeps a submit that
     // drains in between honest: it can only unindex a range that is there.
-    let Some(scheduler) = scheduler() else {
-        return;
-    };
     if let Some(dest) = dest {
         ranges(&scheduler.destinations).add(Some(dest));
     }
@@ -1581,7 +1587,7 @@ fn queue(this: QueueRef, command: Command) {
 /// [`Unsubmitted`]), and the decision to wait is made under the same lock as
 /// the wait: a finish cannot slip between the two and its notify be lost.
 fn wait_for_room(
-    scheduler: &'static Scheduler,
+    scheduler: &Scheduler,
     id: u64,
     shared: &Unsubmitted,
     mut command: Command,
@@ -2438,12 +2444,6 @@ mod queue_tests {
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
     }
 
-    fn queue_for_test() -> *mut Instance<Queue> {
-        let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
-        let mut raw = std::ptr::null_mut();
-        assert_eq!(create_queue(std::ptr::null(), &desc, std::ptr::null(), &mut raw), S_OK);
-        raw.cast()
-    }
 
     /// The worker floor: a quarter of the processors, 2 at least and 8 at
     /// most (RedHex `6dd2a611`: 4 on a 16-thread Ryzen 7 9800X3D).
@@ -2533,6 +2533,19 @@ mod queue_tests {
             now: 0,
             lane_now: [0; 3],
             finished_waiters: 0,
+        }
+    }
+
+    /// A private scheduler with no worker threads. Tests can choose exactly
+    /// which request starts or finishes without competing with live workers
+    /// or touching the addresses owned by another parallel test.
+    fn isolated_scheduler() -> Scheduler {
+        let lanes = lanes(STAGING);
+        Scheduler {
+            destinations: Arc::clone(&lanes.destinations),
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
         }
     }
 
@@ -2776,19 +2789,25 @@ mod queue_tests {
     /// `finished` side is `finished_waiters`, counted around every wait.
     #[test]
     fn a_wakeup_is_skipped_only_when_nothing_waits() {
-        let scheduler = scheduler().unwrap();
-        // Nobody waits for a finish right now: the worker loop's notify is
-        // skipped (`finished_waiters == 0`), which cannot be shown by waking,
-        // only by the count the waiters keep under the lock.
+        let scheduler = isolated_scheduler();
+        // No other test can change this scheduler's waiter count.
         assert_eq!(scheduler.lock().finished_waiters, 0, "nothing waits");
-        // No submission: no worker is woken (`wake_workers(scheduler, 0)`).
-        wake_workers(scheduler, 0);
-        wake_workers(scheduler, 1);
+        wake_workers(&scheduler, 0);
+        wake_workers(&scheduler, 1);
     }
 
     #[test]
     fn cancelling_a_queue_leaves_an_overlapping_running_read_protected() {
-        let (a, b) = (queue_for_test(), queue_for_test());
+        let scheduler = isolated_scheduler();
+        let (a, b) = {
+            let mut lanes = scheduler.lock();
+            let a = Lane::new(0, 8);
+            let b = Lane::new(0, 8);
+            let shared = (Arc::clone(&a.unsubmitted), Arc::clone(&b.unsubmitted));
+            lanes.lanes.insert(0, a);
+            lanes.lanes.insert(1, b);
+            shared
+        };
         let mut bytes = [0u8; 96];
         let source = [1u8; 32];
         let at = bytes.as_ptr() as usize;
@@ -2796,31 +2815,26 @@ mod queue_tests {
             options: MEMORY_SOURCE, destination: bytes.as_mut_ptr().cast(), _page_offset: 0, destination_size: 32,
             source: source.as_ptr().cast(), offset: 0, source_size: 32, intermediate_size: 0, tag: 0, name: std::ptr::null(),
         };
-        enqueue_request(a, &r);
-        enqueue_request(b, &r);
-        enqueue_request(b, &Request { destination: bytes[64..].as_mut_ptr().cast(), ..r });
-        assert!(destination_in_flight(at + 64, 32));
+        queue_on(&scheduler, 0, &a, Command::Read(r, None));
+        queue_on(&scheduler, 1, &b, Command::Read(r, None));
+        queue_on(&scheduler, 1, &b, Command::Read(Request { destination: bytes[64..].as_mut_ptr().cast(), ..r }, None));
+        assert!(ranges(&scheduler.destinations).meets(at + 64, 32));
 
-        let scheduler = scheduler().unwrap();
+        let commands = take_commands(&a);
         let job = {
             let mut lanes = scheduler.lock();
-            // SAFETY: the test holds its newly created queue until `release`.
-            let id = unsafe { (*a).state.id };
-            let shared = Arc::clone(&lanes.lanes[&id].unsubmitted);
-            let commands = take_commands(&shared);
-            lanes.submit(id, commands, false);
+            assert_eq!(lanes.submit(0, commands, false), 1);
             assert!(ranges(&lanes.destinations).meets(at, 32));
             let job = lanes.start().expect("the submitted read");
-            assert_eq!(job.lane, id);
+            assert_eq!(job.lane, 0);
             job
         };
-        close(b);
-        assert!(!destination_in_flight(at + 64, 32));
-        assert!(destination_in_flight(at + 31, 1));
+        close_lane_on(&scheduler, 1);
+        assert!(!ranges(&scheduler.destinations).meets(at + 64, 32));
+        assert!(ranges(&scheduler.destinations).meets(at + 31, 1));
         scheduler.lock().finish(&job, Err(E_INVALIDARG));
-        assert!(!destination_in_flight(at, 32));
-        release(a);
-        release(b);
+        assert!(!ranges(&scheduler.destinations).meets(at, 32));
+        close_lane_on(&scheduler, 0);
     }
 
     #[test]
