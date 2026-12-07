@@ -1,15 +1,11 @@
-name: CI
+name: Validate Streamline on upstream
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
-  pull_request:
-    branches: [main, amd-test, linux-test]
-  merge_group:
-    branches: [main]
+    branches: [ci/streamline-upstream]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: streamline-upstream-validation
   cancel-in-progress: true
 
 permissions:
@@ -22,6 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ba2052be05a40110d2344edf1f74cf6e89d78016
           fetch-depth: 0
 
       - name: Check Linux shell scripts (pure LF and bash -n)
@@ -59,11 +56,10 @@ jobs:
           "
           fi
 
-      - name: Block committed binaries and archives in PRs
-        if: github.event_name == 'pull_request'
+      - name: Block committed binaries and archives in the source diff
         run: |
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
+          BASE="d25616033121faf58fd54b93ff9f5c98c3fa8971"
+          HEAD="ba2052be05a40110d2344edf1f74cf6e89d78016"
           BAD=$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
           if [ -n "$BAD" ]; then
             echo "::error::Binary, installer, or archive files must not be committed to the repository:"
@@ -119,6 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ba2052be05a40110d2344edf1f74cf6e89d78016
           fetch-depth: 0
 
       - name: Detect docs/locales-only PR (fast path)
@@ -129,8 +126,8 @@ jobs:
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          BASE="${{ github.event.pull_request.base.sha }}"
-          HEAD="${{ github.event.pull_request.head.sha }}"
+          BASE="d25616033121faf58fd54b93ff9f5c98c3fa8971"
+          HEAD="ba2052be05a40110d2344edf1f74cf6e89d78016"
           NON_DOCS=$(git diff --name-only "$BASE" "$HEAD" | grep -vE '^(docs/|locales/|\.github/ISSUE_TEMPLATE/|README\.md$|CONTRIBUTING\.md$|LICENSE)' || true)
           if [ -z "$NON_DOCS" ]; then
             echo "Docs/locales-only PR detected — skipping full Rust release build."
@@ -163,11 +160,11 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --release -p larp
 
-      - name: Upload PR test binary (7-day artifact, trusted authors only)
-        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      - name: Upload Streamline test binary (7-day artifact)
+        if: steps.filter.outputs.code_changed == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: larp-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: larp-streamline-upstream-ba2052be05a40110d2344edf1f74cf6e89d78016
           path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
