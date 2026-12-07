@@ -976,6 +976,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
+                        crate::modules::placement::background_thread();
                         // Its own handle's slot (`this_thread`).
                         ME.with(|me| me.set(i));
                         // Set before any work: the worker takes the priority

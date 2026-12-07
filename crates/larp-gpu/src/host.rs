@@ -133,7 +133,10 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<std::collections::BTreeMap<u64, Vec<Retired>>> =
+    Mutex::new(std::collections::BTreeMap::new());
+/// Lock-free count of objects pending submission or queued across `RETIRED` and `RETIRED_RELEASE`.
+static RETIRED_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -144,7 +147,7 @@ struct SubmitWindow {
     next_token: u64,
     active: Vec<u64>,
     pending_retired: Vec<(u64, Retired)>,
-    pending_release: Vec<ReleaseEntry>,
+    pending_release: Vec<(u64, ReleaseEntry)>,
 }
 
 impl SubmitWindow {
@@ -181,7 +184,7 @@ impl SubmitWindow {
                 .into_iter()
                 .partition(|(need, ..)| *need < min_active);
             self.pending_release = keep;
-            ready
+            ready.into_iter().map(|(_, entry)| entry).collect()
         };
         (ready_retired, ready_release)
     }
@@ -223,6 +226,7 @@ impl Drop for ActiveGuard {
             return;
         }
         if stamp <= FINISHED.load(Ordering::SeqCst) {
+            RETIRED_WAITING.fetch_sub(ready_retired.len() + ready_release.len(), Ordering::Relaxed);
             drop((ready_retired, ready_release));
         } else {
             stamp_ready_retirements(stamp, ready_retired, ready_release);
@@ -289,10 +293,11 @@ fn stamp_ready_retirements(
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_retired
             } else {
-                retired.extend(ready_retired.into_iter().map(|obj| (stamp, obj)));
+                retired.entry(stamp).or_default().extend(ready_retired);
                 Vec::new()
             }
         };
+        RETIRED_WAITING.fetch_sub(drop_now.len(), Ordering::Relaxed);
         drop(drop_now);
     }
     if !ready_release.is_empty() {
@@ -301,10 +306,11 @@ fn stamp_ready_retirements(
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_release
             } else {
-                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                retired.entry(stamp).or_default().extend(ready_release);
                 Vec::new()
             }
         };
+        RETIRED_WAITING.fetch_sub(drop_now.len(), Ordering::Relaxed);
         drop(drop_now);
     }
 }
@@ -1375,6 +1381,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(need) = win.active.iter().copied().max() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
             win.pending_retired.push((need, Retired(Box::new(object))));
             return;
         }
@@ -1391,7 +1398,8 @@ pub(crate) fn retire<T: 'static>(object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, Retired(Box::new(object))));
+            RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
+            retired.entry(started).or_default().push(Retired(Box::new(object)));
             None
         }
     };
@@ -1404,8 +1412,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+type ReleaseEntry = (usize, Box<dyn std::any::Any + Send>);
+static RETIRED_RELEASE: Mutex<std::collections::BTreeMap<u64, Vec<ReleaseEntry>>> =
+    Mutex::new(std::collections::BTreeMap::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1418,7 +1427,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(need) = win.active.iter().copied().max() {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((need, bytes, Box::new(object)));
+            RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
+            win.pending_release.push((need, (bytes, Box::new(object))));
             return;
         }
         STARTED.load(Ordering::SeqCst) + u64::from(RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0)
@@ -1434,7 +1444,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
             Some(object)
         } else {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
+            RETIRED_WAITING.fetch_add(1, Ordering::Relaxed);
+            retired.entry(started).or_default().push((bytes, Box::new(object)));
             None
         }
     };
@@ -1452,6 +1463,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -1478,36 +1490,47 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
+    let done: std::collections::BTreeMap<u64, Vec<Retired>> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
-            Vec::new()
+            std::collections::BTreeMap::new()
+        } else if finished == u64::MAX {
+            std::mem::take(&mut *retired)
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+            let keep = retired.split_off(&(finished + 1));
+            std::mem::replace(&mut *retired, keep)
         }
     };
-    drop(done);
-    let release_done: Vec<ReleaseEntry> = {
+    if !done.is_empty() {
+        let count: usize = done.values().map(Vec::len).sum();
+        RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
+        drop(done);
+    }
+    let release_buckets: std::collections::BTreeMap<u64, Vec<ReleaseEntry>> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        if finished == u64::MAX {
+            std::mem::take(&mut *retired)
+        } else {
+            let keep = retired.split_off(&(finished + 1));
+            std::mem::replace(&mut *retired, keep)
+        }
     };
-    if release_done.is_empty() {
+    if release_buckets.is_empty() {
         return;
     }
-    let batch_bytes = release_done
-        .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+    let count: usize = release_buckets.values().map(Vec::len).sum();
+    RETIRED_WAITING.fetch_sub(count, Ordering::Relaxed);
+    let mut release_done = Vec::with_capacity(count);
+    let mut batch_bytes = 0usize;
+    for (_, mut entries) in release_buckets {
+        for &(b, _) in &entries {
+            batch_bytes = batch_bytes.saturating_add(b);
+        }
+        release_done.append(&mut entries);
+    }
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1540,7 +1563,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+            let entry: ReleaseEntry = (bytes, Box::new(object));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
@@ -1565,13 +1588,7 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
 pub(crate) fn retired_waiting() -> usize {
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let pending = {
-        let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        win.pending_retired.len() + win.pending_release.len()
-    };
-    retired + release + pending
+    RETIRED_WAITING.load(Ordering::Relaxed)
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -2160,9 +2177,19 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
+/// What each of the layer's non-blocking background threads (reaper, disk
+/// writers, watchers) calls first (`larp-hle`'s placement: binds it to
+/// efficiency cores on hybrid CPUs so background work never steals P-cores).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Sets what each of the layer's background threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -2172,6 +2199,15 @@ pub fn on_frame_thread(start: fn()) {
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by non-blocking background threads (COM reaper, pipeline blob
+/// disk writer, progress/watchdog helpers) so hybrid CPUs can isolate them
+/// to efficiency cores.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }
@@ -3277,6 +3313,20 @@ fn record_twin_copy(
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+}
+
+/// Whether per-draw `SetMarker` breadcrumbs are recorded in release builds
+/// (`LARP_D3D12_DRED=markers`). Keeping them opt-in avoids per-draw UTF-16
+/// allocations and marker recording while DRED breadcrumbs/page-faults remain
+/// active under `LARP_D3D12_DRED=1`.
+#[cfg(not(feature = "diagnostics"))]
+fn dred_markers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_D3D12_DRED")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("markers"))
+    })
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -11520,7 +11570,7 @@ impl HostList {
     /// command of the layer's own has no marker before it.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
-        if dred_on() {
+        if dred_markers_on() {
             self.marker(what(), None);
         }
     }
@@ -11594,6 +11644,9 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !dred_on() && !cfg!(feature = "diagnostics") {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -12288,6 +12341,22 @@ impl HostList {
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+    }
+
+    /// Keeps two objects (e.g. a pipeline and its root signature) alive until
+    /// the list is reset under a single lock acquisition.
+    pub(crate) fn keep_pair(&self, first: &impl Interface, second: &impl Interface) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(first.as_raw() as usize)
+            && let Ok(object) = first.cast::<windows::core::IUnknown>()
+        {
+            deferred.kept.push(object);
+        }
+        if deferred.kept_ids.insert(second.as_raw() as usize)
+            && let Ok(object) = second.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
@@ -16591,6 +16660,7 @@ mod execute_own_retirement_tests {
             };
             RETIRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
             RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            RETIRED_WAITING.store(0, Ordering::Relaxed);
             Self {
                 _lock: lock,
                 started: prev_started,
@@ -16613,6 +16683,7 @@ mod execute_own_retirement_tests {
                 win.pending_release.clear();
                 win.next_token = self.next_token;
             }
+            RETIRED_WAITING.store(0, Ordering::Relaxed);
             SUBMIT_IN_PROGRESS.store(self.submit, Ordering::SeqCst);
             RUN_OWN_ACTIVE.store(self.run_own, Ordering::SeqCst);
             STARTED.store(self.started, Ordering::SeqCst);
@@ -16897,10 +16968,11 @@ mod execute_own_retirement_tests {
 
         // Simulate `FINISHED` having already caught up to (and buried) `stamp`
         // before a preempted thread reaches `stamp_ready_retirements`.
+        RETIRED_WAITING.fetch_add(2, Ordering::Relaxed);
         stamp_ready_retirements(
             80,
             vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
-            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+            vec![(64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
         );
 
         assert!(dropped_retired.load(Ordering::SeqCst));
