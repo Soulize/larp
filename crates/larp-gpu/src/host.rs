@@ -6,7 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -1018,6 +1018,8 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::hudless::sweep_idle(now);
+    crate::planes::sweep_idle(now);
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -9384,8 +9386,14 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
     ) -> windows::core::Result<u64> {
-        // (None where every list of the submission was left out: then only
-        // the signal is sent.)
+        self.enqueue_lists(queue, lists);
+        self.signal(submitted, queue)
+    }
+
+    /// Enqueues closed command lists without signalling. The caller holds
+    /// the submission lock and must signal before publishing its flight.
+    fn enqueue_lists(&self, queue: usize, lists: &[Option<ID3D12CommandList>]) {
+        // (Empty where every list of the submission was left out.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
@@ -9401,7 +9409,6 @@ impl Host {
         }
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
-        self.signal(submitted, queue)
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -9799,7 +9806,7 @@ impl Host {
     /// Sends a closed, layer-owned present list without title copy-back,
     /// pipeline preparation or range tracking. Its caller retains the list
     /// and source resources until the flight's submission number finishes.
-    fn execute_own(&self, list: &HostList, textures: &[usize], present: impl FnOnce() -> bool) -> u64 {
+    fn execute_own(&self, list: &HostList, textures: &[usize], present: impl FnOnce()) -> u64 {
         late_threads();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let was_working = working(true);
@@ -9831,24 +9838,20 @@ impl Host {
 
         list.layouts_submitted();
         let prepared = std::time::Instant::now();
-        let fence = crate::submitzones::host(|| {
+        crate::submitzones::host(|| {
             // Retain the ordinary submission's ordering behind copy-queue
             // uploads, including uploads queued by other title threads.
             self.behind_copies(queue);
-            self.send_lists(&mut submitted, queue, &[list.list.cast().ok()])
+            self.enqueue_lists(queue, &[list.list.cast().ok()]);
         });
+        // Streamline's D3D12 mode orders DLSS-G reads on the presenting
+        // queue. One signal after the copy and optional proxy Present covers
+        // both; keep the submission lock until the flight is published so
+        // compute writes cannot pass the resource reads.
+        present();
+        let fence = self.signal(&mut submitted, queue)
+            .unwrap_or_else(|e| fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")));
         self.card_sent(queue);
-        let mut fence = match fence {
-            Ok(fence) => fence,
-            Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
-        };
-        // Streamline's D3D12 queue mode blocks the presenting queue behind
-        // DLSS-G. Tag and Present under the submission lock and signal behind
-        // those reads. Later compute writes to touched textures wait for it.
-        if present() {
-            fence = self.signal(&mut submitted, queue)
-                .unwrap_or_else(|e| fail(format_args!("Streamline present completion could not be signalled ({e})")));
-        }
         let layers = crate::cardzones::layers_sent(1, queue);
         let sent_at = crate::cardzones::sent_at();
         SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
@@ -13422,6 +13425,7 @@ struct PresentSlot {
     copy: HostList,
     flown: u64,
     last_used_ms: u64,
+    needs_cleanup: bool,
     composer: Option<crate::planes::Composer>,
     hudless: crate::slfg::Hudless,
 }
@@ -13434,46 +13438,70 @@ struct Presenter {
     color_space: crate::hdr::ColorSpaceState,
     copy: HostList,
     copy_last_used_ms: u64,
+    copy_needs_cleanup: bool,
     composer: Option<crate::planes::Composer>,
     hudless: crate::slfg::Hudless,
     /// A list for each present in flight, reused after its submission finishes.
     ahead: Vec<PresentSlot>,
+    last_cache_sweep_ms: u64,
+    cache_policy: Option<([u32; 2], DXGI_FORMAT, bool)>,
     hwnd: HWND,
     meter: Meter,
 }
 
 impl Presenter {
-    fn trim_completed(&mut self, now: u64, size: [u32; 2], format: DXGI_FORMAT, overlays: usize, keep_hudless: bool) {
+    /// Collect completed flights and find an available slot in the same
+    /// pass. Release each list's capture leases only once, promptly after
+    /// its fence completes. Full cache maintenance runs at most four times
+    /// per second unless size, format or frame-generation state changes.
+    fn collect_completed(&mut self, now: u64, size: [u32; 2], format: DXGI_FORMAT, keep_hudless: bool) -> (Option<usize>, u64) {
         let finished = FINISHED.load(Ordering::Acquire);
-        self.ahead.retain_mut(|slot| {
-            if slot.flown > finished {
-                return true;
-            }
-            if crate::planes::idle_slot(slot.flown, finished, slot.last_used_ms, now) {
-                return false;
-            }
-            if !slot.copy.released() {
-                slot.copy.release();
-            }
-            if let Some(composer) = slot.composer.as_mut() {
-                composer.trim_completed(size, overlays);
-            }
-            slot.hudless.trim_completed(size, format, keep_hudless);
-            true
-        });
-        // Synchronous presentation waits for the GPU before returning.
-        if !self.copy.released() {
-            self.copy.release();
+        let policy = (size, format, keep_hudless);
+        let sweep = self.cache_policy != Some(policy)
+            || now.saturating_sub(self.last_cache_sweep_ms) >= crate::planes::CACHE_SWEEP_MS;
+        if sweep {
+            self.cache_policy = Some(policy);
+            self.last_cache_sweep_ms = now;
+            self.ahead.retain(|slot| !crate::planes::idle_slot(slot.flown, finished, slot.last_used_ms, now));
         }
-        if crate::planes::idle_slot(0, 0, self.copy_last_used_ms, now) {
+        let mut available = None;
+        let mut air = 0;
+        for (index, slot) in self.ahead.iter_mut().enumerate() {
+            if slot.flown > finished {
+                air += 1;
+                continue;
+            }
+            let completed = slot.needs_cleanup;
+            if completed {
+                slot.copy.release();
+                if let Some(composer) = slot.composer.as_mut() {
+                    composer.trim_completed();
+                }
+                slot.needs_cleanup = false;
+            }
+            if completed || sweep {
+                slot.hudless.trim_completed(now, size, format, keep_hudless);
+            }
+            if available.is_none() {
+                available = Some(index);
+            }
+        }
+        // Synchronous presentation waits for the GPU before returning.
+        let completed = self.copy_needs_cleanup;
+        if completed {
+            self.copy.release();
+            if let Some(composer) = self.composer.as_mut() {
+                composer.trim_completed();
+            }
+            self.copy_needs_cleanup = false;
+        }
+        if sweep && crate::planes::idle_slot(0, 0, self.copy_last_used_ms, now) {
             self.composer = None;
             self.hudless = crate::slfg::Hudless::default();
-        } else {
-            if let Some(composer) = self.composer.as_mut() {
-                composer.trim_completed(size, overlays);
-            }
-            self.hudless.trim_completed(size, format, keep_hudless);
+        } else if completed || sweep {
+            self.hudless.trim_completed(now, size, format, keep_hudless);
         }
+        (available, air)
     }
 }
 
@@ -14661,21 +14689,27 @@ impl Host {
         if proxy && !streamline {
             crate::slfg::deactivate();
         }
-        let want_hudless = streamline && crate::dlssfg::asked_count() != 0
-            && (!over.is_empty() || hudless.is_some());
+        let keep_hudless = streamline && crate::dlssfg::asked_count() != 0;
+        let want_hudless = keep_hudless && (!over.is_empty() || hudless.is_some());
         let separate = hudless.as_ref().filter(|_| over.is_empty());
         let bare = separate.map_or(texture, |capture| &capture.texture);
+        let bare_desc = if want_hudless && separate.is_some() {
+            // SAFETY: the capture holds its resource and ring lease.
+            unsafe { bare.GetDesc() }
+        } else {
+            desc
+        };
         // The late path submits, tags and presents under the submission
         // lock, preventing other host work from overwriting the tagged scene.
         let reuse_hudless = want_hudless && late() && !read_now
             && crate::planes::hudless_matches_output(
-                &unsafe { bare.GetDesc() }, [width, height], format, scene.placement,
+                &bare_desc, [width, height], format, scene.placement,
                 scene.color_space, color_space, crate::planes::exposure_ev(),
                 crate::planes::aspect_viewport([width, height]).is_some(),
             )
             && (separate.is_some() || crate::barriers::uniform_d3d12_state(shown).is_some());
         let now = now_ms();
-        p.trim_completed(now, [width, height], format, over.len(), want_hudless && !reuse_hudless);
+        let (available, air) = p.collect_completed(now, [width, height], format, keep_hudless);
         if !streamline
             && crate::dlssfg::present(
                 self,
@@ -14705,17 +14739,15 @@ impl Host {
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
-            let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|slot| slot.flown > finished).count() as u64;
-                p.ahead.iter().position(|slot| slot.flown <= finished).or_else(|| {
+                available.or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push(PresentSlot {
                         copy: list,
                         flown: 0,
                         last_used_ms: now,
+                        needs_cleanup: true,
                         composer: None,
                         hudless: crate::slfg::Hudless::default(),
                     });
@@ -14728,10 +14760,12 @@ impl Host {
                 Some(i) => {
                     let slot = &mut p.ahead[i];
                     slot.last_used_ms = now;
+                    slot.needs_cleanup = true;
                     (&slot.copy, &mut slot.composer, &mut slot.hudless)
                 }
                 None => {
                     p.copy_last_used_ms = now;
+                    p.copy_needs_cleanup = true;
                     (&p.copy, &mut p.composer, &mut p.hudless)
                 }
             };
@@ -14821,17 +14855,13 @@ impl Host {
                 let source_state = if let Some(capture) = separate {
                     // Retain the capture's ring lease until DLSS-G consumes it.
                     copy.hold(Box::new(capture.clone()));
-                    Some(D3D12_RESOURCE_STATE_COPY_DEST.0 as u32)
+                    D3D12_RESOURCE_STATE_COPY_DEST.0 as u32
                 } else {
-                    crate::barriers::uniform_d3d12_state(shown)
+                    // Read the title-owned texture's actual state once the
+                    // submission lock is held immediately before tagging.
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32
                 };
-                *hudless_output = crate::slfg::Hudless::default();
-                static REUSED: AtomicBool = AtomicBool::new(false);
-                if source_state.is_some() && !REUSED.swap(true, Ordering::Relaxed) {
-                    tracing::info!(width, height, format = format.0, captured = separate.is_some(),
-                        "Streamline: reusing the HUD-free input without a composition target");
-                }
-                source_state.map(|state| (bare.clone(), state))
+                Some((bare.clone(), source_state))
             } else if want_hudless {
                 let source_state = D3D12_RESOURCE_STATE_COPY_DEST;
                 let (to_read, from_read) = if separate.is_none() {
@@ -14841,7 +14871,7 @@ impl Host {
                     (Vec::new(), Vec::new())
                 };
                 crate::barriers::record_textures(list, &to_read);
-                let made = crate::planes::view(&bare.GetDesc()).and_then(|viewed| {
+                let made = crate::planes::view(&bare_desc).and_then(|viewed| {
                     hudless_output.record(self, list, [width, height], format, color_space, crate::planes::Plane {
                         texture: bare,
                         format: viewed,
@@ -14856,7 +14886,6 @@ impl Host {
                 }
                 made.map(|texture| (texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32))
             } else {
-                *hudless_output = crate::slfg::Hudless::default();
                 None
             };
             if let Some((before, after)) = to_present {
@@ -14889,13 +14918,17 @@ impl Host {
                             Some((texture, state))
                         }
                     });
+                    if reuse_hudless && hudless.is_some() {
+                        static REUSED: std::sync::Once = std::sync::Once::new();
+                        REUSED.call_once(|| {
+                            tracing::info!(width, height, format = format.0, captured = separate.is_some(),
+                                "Streamline: reusing the HUD-free input without a composition target");
+                        });
+                    }
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], hudless, sl_ui);
                 }
-                presented(swap_chain.Present(0, present_flags()));
-                if streamline {
-                    crate::slfg::after_present();
-                }
-                called.elapsed()
+                let result = swap_chain.Present(0, present_flags());
+                (result, called.elapsed())
             };
             let mut call = None;
             let flown = match slot {
@@ -14903,9 +14936,6 @@ impl Host {
                     let before_signal = || {
                         if streamline {
                             call = Some(call_present());
-                            true
-                        } else {
-                            false
                         }
                     };
                     let flown = if over.is_empty() {
@@ -14932,13 +14962,19 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let call = call.unwrap_or_else(|| {
+            let (result, call) = call.unwrap_or_else(|| {
                 if streamline {
                     self.present_streamline_sync(call_present)
                 } else {
                     call_present()
                 }
             });
+            // Frame counters and the plugin's status query need neither
+            // the submission lock nor the completion signal.
+            presented(result);
+            if streamline {
+                crate::slfg::after_present();
+            }
             if flown != 0 {
                 present_ahead(flown, air, call);
             }
@@ -15072,9 +15108,12 @@ impl Host {
                 color_space: crate::hdr::new_swap_chain(),
                 copy,
                 copy_last_used_ms: now_ms(),
+                copy_needs_cleanup: true,
                 composer: None,
                 hudless: crate::slfg::Hudless::default(),
                 ahead: Vec::new(),
+                last_cache_sweep_ms: 0,
+                cache_policy: None,
                 hwnd,
                 meter: Meter::new(),
             })

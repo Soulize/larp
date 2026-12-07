@@ -108,6 +108,7 @@ const HUD_RING: usize = 6;
 struct HudlessSlot {
     texture: ID3D12Resource,
     lease: Weak<()>,
+    last_used_ms: u64,
 }
 
 /// The textures the copies go to in turn (a present reads one while later
@@ -115,7 +116,7 @@ struct HudlessSlot {
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    slots: [HudlessSlot; HUD_RING],
+    slots: Vec<HudlessSlot>,
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -225,7 +226,7 @@ pub(crate) fn before_target_draw(
         }
         return;
     };
-    let Some(copy) = hudless_texture(texture, id) else { return };
+    let Some(copy) = hudless_texture(texture) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
@@ -390,12 +391,9 @@ fn complement(scissors: &[RECT], size: [u32; 2]) -> Vec<RECT> {
     free
 }
 
-/// One of the six textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still owns and whose GPU consumers have finished), made like
-/// `target` in the swap chain's format; `None` if it is not a suitable 2D
-/// texture or all six slots are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Capture> {
+/// Reuse an unleased capture texture, or allocate one more on demand
+/// up to HUD_RING. A capture can reserve a slot across several submissions.
+fn hudless_texture(target: &ID3D12Resource) -> Option<Capture> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -417,36 +415,47 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Capture> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+    let now = crate::host::now_ms();
+    let mut pool = lock(&HUD_TEXTURES);
+    if pool.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        // Outstanding captures keep both the old resource and their lease.
+        *pool = Some(HudlessTextures { size, format: format.0, slots: Vec::with_capacity(HUD_RING) });
+    }
+    let slots = &mut pool.as_mut()?.slots;
+    let index = if let Some(index) = slots.iter().position(|slot| slot.lease.strong_count() == 0) {
+        index
+    } else if slots.len() < HUD_RING {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let slots = (0..HUD_RING)
-            .map(|_| {
-                let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
-                Some(HudlessSlot { texture, lease: Weak::new() })
-            })
-            .collect::<Option<Vec<_>>>()?;
-        let slots: [HudlessSlot; HUD_RING] = slots.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, slots });
+        let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        slots.push(HudlessSlot { texture, lease: Weak::new(), last_used_ms: now });
+        slots.len() - 1
+    } else {
+        HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    // Reserve before releasing the pool lock: concurrent recording cannot
+    // choose the same texture while a list or a GPU consumer holds the lease.
+    let selected = &mut slots[index];
+    let lease = Arc::new(());
+    selected.lease = Arc::downgrade(&lease);
+    selected.last_used_ms = now;
+    Some(Capture { texture: selected.texture.clone(), _lease: lease })
+}
+
+/// Called by the host's existing once-a-second idle resource sweep.
+/// Busy captures are never reclaimed, and capture recording never waits on
+/// a sweep for the submission lock.
+pub(crate) fn sweep_idle(now: u64) {
+    let Ok(mut pool) = HUD_TEXTURES.try_lock() else { return };
+    if let Some(pool) = pool.as_mut() {
+        pool.slots.retain(|slot| {
+            slot.lease.strong_count() != 0
+                || now.saturating_sub(slot.last_used_ms) < crate::planes::CACHE_IDLE_MS
+        });
     }
-    let slots = &mut slot.as_mut()?.slots;
-    // Reserve before returning, so concurrently recording lists cannot
-    // choose the same slot. The capture and list retain the lease until
-    // the relevant fences complete.
-    for i in 0..HUD_RING {
-        let pick = (id as usize + i) % HUD_RING;
-        let selected = &mut slots[pick];
-        if selected.lease.strong_count() == 0 {
-            let lease = Arc::new(());
-            selected.lease = Arc::downgrade(&lease);
-            return Some(Capture { texture: selected.texture.clone(), _lease: lease });
-        }
-    }
-    HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
-    None
 }
 
 /// A host list that recorded copy `id` of the colour without the interface

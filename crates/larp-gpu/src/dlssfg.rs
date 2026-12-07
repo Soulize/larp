@@ -1309,6 +1309,7 @@ struct Presenting {
     /// The value last signalled behind a list of ours.
     sent: u64,
     lists: Vec<OwnList>,
+    last_cache_sweep_ms: u64,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
@@ -1365,6 +1366,7 @@ impl Presenting {
             fence,
             sent: 0,
             lists: Vec::new(),
+            last_cache_sweep_ms: 0,
             pictures: None,
             feature: None,
             refused: None,
@@ -1393,20 +1395,21 @@ impl Presenting {
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
         let now = crate::host::now_ms();
-        let size = self.window.0;
-        let overlays = self.overlay_metadata.len();
-        self.lists.retain_mut(|slot| {
-            if slot.sent > finished {
-                return true;
-            }
-            if crate::planes::idle_slot(slot.sent, finished, slot.last_used_ms, now) {
-                return false;
-            }
-            if let Some(composer) = slot.composer.as_mut() {
-                composer.trim_completed(size, overlays);
-            }
-            true
-        });
+        if now.saturating_sub(self.last_cache_sweep_ms) >= crate::planes::CACHE_SWEEP_MS {
+            self.last_cache_sweep_ms = now;
+            self.lists.retain_mut(|slot| {
+                if slot.sent > finished {
+                    return true;
+                }
+                if crate::planes::idle_slot(slot.sent, finished, slot.last_used_ms, now) {
+                    return false;
+                }
+                if let Some(composer) = slot.composer.as_mut() {
+                    composer.trim_completed();
+                }
+                true
+            });
+        }
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1434,6 +1437,9 @@ impl Presenting {
         };
         let own = &mut self.lists[index];
         own.last_used_ms = now;
+        if let Some(composer) = own.composer.as_mut() {
+            composer.trim_completed();
+        }
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
         let ran = unsafe {

@@ -322,12 +322,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// layout when every subresource shares one known layout.
 pub(crate) fn uniform_d3d12_state(texture: &crate::resource::HostTexture) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::*;
-    let layouts = texture.layouts();
-    let first = layouts.first()?.1;
-    if !layouts.iter().all(|(_, l)| *l == first) {
-        return None;
-    }
-    Some(match first {
+    Some(match texture.uniform_layout()? {
         LAYOUT_COMMON | LAYOUT_DISPLAYED => D3D12_RESOURCE_STATE_COMMON.0 as u32,
         LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => D3D12_RESOURCE_STATE_GENERIC_READ.0 as u32,
         LAYOUT_RENDER_TARGET => D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,

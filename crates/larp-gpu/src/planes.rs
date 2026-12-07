@@ -244,6 +244,8 @@ pub(crate) fn hudless_matches_output(
 /// Present command-list slots may be reused while active. Once their GPU
 /// submissions finish, two seconds of inactivity allows them to be removed.
 pub(crate) const CACHE_IDLE_MS: u64 = 2_000;
+/// Full slot-cache scans are limited to four per second in a steady state.
+pub(crate) const CACHE_SWEEP_MS: u64 = 250;
 
 pub(crate) fn idle_slot(sent: u64, finished: u64, last_used_ms: u64, now_ms: u64) -> bool {
     sent <= finished && now_ms.saturating_sub(last_used_ms) >= CACHE_IDLE_MS
@@ -415,6 +417,28 @@ impl Pass {
     }
 }
 
+/// The composition intermediates are private to lists submitted on the
+/// host graphics queue. Each recorded composition starts and ends with
+/// them in PIXEL_SHADER_RESOURCE state; that queue orders their reuse even
+/// across distinct command-list slots. Each slot retains its own references
+/// until its fence completes, including across a pool resize or idle sweep.
+struct ScratchPool {
+    size: [u32; 2],
+    textures: Vec<(ID3D12Resource, u64)>,
+}
+
+static SCRATCH: Mutex<ScratchPool> = Mutex::new(ScratchPool { size: [0, 0], textures: Vec::new() });
+
+/// Called by the existing host idle sweep. Retain briefly unused targets
+/// to avoid reallocating when overlay counts fluctuate. In-flight lists
+/// retain their own references independently of the pool.
+pub(crate) fn sweep_idle(now: u64) {
+    let Ok(mut pool) = SCRATCH.try_lock() else { return };
+    while pool.textures.last().is_some_and(|(_, used)| now.saturating_sub(*used) >= CACHE_IDLE_MS) {
+        pool.textures.pop();
+    }
+}
+
 /// Owned by one presenter command-list slot. Reuse only after its previous
 /// GPU submission completes; every draw within a submission gets distinct SRVs.
 pub(crate) struct Composer {
@@ -423,7 +447,6 @@ pub(crate) struct Composer {
     step: u32,
     scratch: Vec<ID3D12Resource>,
     sources: Vec<ID3D12Resource>,
-    size: [u32; 2],
 }
 
 impl Composer {
@@ -435,7 +458,6 @@ impl Composer {
             step: unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) },
             scratch: Vec::new(),
             sources: Vec::new(),
-            size: [0, 0],
         })
     }
 
@@ -459,15 +481,19 @@ impl Composer {
             self.views = Self::views(device, draws)?;
             self.capacity = draws;
         }
-        if self.size != size {
-            self.scratch.clear();
-            self.size = size;
-        }
-        // Two-plane presents draw directly. Extra overlays use at most two
-        // floating-point targets, alternating without sampling the destination.
+        self.scratch.clear();
+        // Two-plane presents draw directly without touching the shared pool.
         let targets = scratch_targets(overlays);
-        self.scratch.truncate(targets);
-        while self.scratch.len() < targets {
+        if targets == 0 {
+            return Ok(());
+        }
+        let now = crate::host::now_ms();
+        let mut pool = SCRATCH.lock().unwrap_or_else(|error| error.into_inner());
+        if pool.size != size {
+            pool.textures.clear();
+            pool.size = size;
+        }
+        while pool.textures.len() < targets {
             let mut texture = None;
             // SAFETY: a fresh single-sample render target of the output size.
             unsafe {
@@ -490,21 +516,20 @@ impl Composer {
                     &mut texture,
                 )?;
             }
-            self.scratch.push(texture.ok_or_else(windows::core::Error::empty)?);
+            pool.textures.push((texture.ok_or_else(windows::core::Error::empty)?, now));
+        }
+        for (texture, used) in &mut pool.textures[..targets] {
+            *used = now;
+            self.scratch.push(texture.clone());
         }
         Ok(())
     }
 
-    /// Release references and surplus FP16 targets once the GPU submission
-    /// completes, including when the next frame does not need composition.
-    pub(crate) fn trim_completed(&mut self, size: [u32; 2], overlays: usize) {
+    /// Once the slot's fence completes, release the resources named by its
+    /// old descriptors. The shared scratch pool retains reusable targets.
+    pub(crate) fn trim_completed(&mut self) {
         self.sources.clear();
-        if self.size != size {
-            self.scratch.clear();
-            self.size = size;
-        } else {
-            self.scratch.truncate(scratch_targets(overlays));
-        }
+        self.scratch.clear();
     }
 
     /// Compose readable source planes into `back`, already in render-target
