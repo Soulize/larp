@@ -36,7 +36,7 @@ Use [Releases](https://github.com/Soulize/oh-my-larp/releases) for published bui
 | FULL | Complete NVIDIA runtime folder with the compiled executable, shader replacements, SDK libraries, SDL3, Streamline, MFG Unlocker and launcher. |
 | UPDATE | Extract over an existing compatible oh-my-larp installation to update the executable, compiled replacement shaders and environment-variable reference. Existing launcher and runtime dependencies are retained. |
 
-The [VERSION](VERSION) file uses `<upstream version>-<local revision>`, such as `1.1.12-1`. A version change on `main` triggers a FULL and UPDATE build and publishes a GitHub Release titled `oh-my-larp v1.1.12-1`. Regular commits and manual builds produce UPDATE artifacts in GitHub Actions. The packaged NVIDIA runtime is currently based on upstream v1.2.0.
+The [VERSION](VERSION) file uses `<upstream version>-<local revision>`, such as `1.1.12-1`. A version change on `main` triggers a FULL and UPDATE build and publishes a GitHub Release titled `oh-my-larp v1.1.12-1`. Regular commits and manual builds produce UPDATE artifacts in GitHub Actions. The packaged NVIDIA runtime is currently based on upstream v1.2.3.
 
 ## Setup on the reference laptop
 
