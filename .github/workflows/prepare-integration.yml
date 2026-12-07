@@ -1,0 +1,44 @@
+name: Prepare v1.2.0-4 integration
+on:
+  push:
+    branches: [integration/v1.2.0-4]
+permissions:
+  contents: write
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge pinned upstream into v1.2.0-1
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch https://github.com/larpcity/larp.git main
+          git switch --detach 993f5f9e47a878722c760768ec3170e405927245
+          git cat-file -e 6ef5191d8843790b4d8072820bdcdd64d4307106^{commit}
+          if ! git merge --no-commit --no-ff 6ef5191d8843790b4d8072820bdcdd64d4307106; then
+            git diff --name-only --diff-filter=U
+            python3 - <<'PY'
+          import pathlib, subprocess
+          paths = subprocess.check_output(["git", "diff", "--name-only", "--diff-filter=U"], text=True).splitlines()
+          for p in paths:
+              print(f"\n===== {p} =====")
+              lines = pathlib.Path(p).read_text().splitlines()
+              active = False
+              for n, line in enumerate(lines, 1):
+                  if line.startswith("<<<<<<< "):
+                      active = True
+                  if active:
+                      print(f"{n}: {line}")
+                  if line.startswith(">>>>>>> "):
+                      active = False
+          PY
+            exit 1
+          fi
+          git commit -m "Merge upstream main at 6ef5191"
+          git push origin HEAD:refs/heads/integration/v1.2.0-4-candidate
