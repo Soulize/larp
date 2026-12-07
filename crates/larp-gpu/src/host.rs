@@ -2230,7 +2230,10 @@ pub(crate) fn host_if_initialized() -> Option<&'static Host> {
 pub(crate) fn host() -> Option<&'static Host> {
 
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            crate::cardmem::initialize_strategy(host.adapter_memory());
+            Some(host)
+        }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None

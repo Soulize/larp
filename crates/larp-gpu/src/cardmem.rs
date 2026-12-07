@@ -323,13 +323,33 @@ impl LowVramStrategy {
     }
 }
 
-pub(crate) fn strategy() -> LowVramStrategy {
-    static STRATEGY: std::sync::OnceLock<LowVramStrategy> = std::sync::OnceLock::new();
-    *STRATEGY.get_or_init(|| {
-        let selected = LowVramStrategy::parse(&std::env::var("LARP_LOW_VRAM_STRATEGY").unwrap_or_default());
-        tracing::info!(strategy = selected.as_str(), "VRAM allocation and reclamation strategy");
+fn default_for_adapter(physical: u64) -> LowVramStrategy {
+    if physical != 0 && physical <= DELUSION_BUDGET {
+        LowVramStrategy::DelusionFix
+    } else {
+        LowVramStrategy::Default
+    }
+}
+
+static REQUESTED_STRATEGY: std::sync::LazyLock<Option<LowVramStrategy>> = std::sync::LazyLock::new(|| {
+    std::env::var("LARP_LOW_VRAM_STRATEGY").ok().map(|raw| LowVramStrategy::parse(&raw))
+});
+static STRATEGY: std::sync::OnceLock<LowVramStrategy> = std::sync::OnceLock::new();
+
+/// Resolve the strategy once the host has selected its actual D3D12 adapter.
+pub(crate) fn initialize_strategy(physical: u64) {
+    STRATEGY.get_or_init(|| {
+        let selected = REQUESTED_STRATEGY.unwrap_or_else(|| default_for_adapter(physical));
+        tracing::info!(strategy = selected.as_str(), vram_mb = physical >> 20, "VRAM allocation and reclamation strategy");
         selected
-    })
+    });
+}
+
+/// The running strategy, also used by the settings menu. Before the host
+/// exists, an explicit choice is available but the hardware default is not
+/// latched until the adapter has been selected.
+pub fn strategy() -> LowVramStrategy {
+    STRATEGY.get().copied().unwrap_or_else(|| REQUESTED_STRATEGY.unwrap_or(LowVramStrategy::Default))
 }
 
 /// The allocation profiles, separate from reclamation so Extreme can use
@@ -474,6 +494,16 @@ mod low_vram_strategy_tests {
 
     fn figures(budget: u64, used: u64) -> Figures {
         Figures { budget, system: budget, used }
+    }
+
+    #[test]
+    fn hardware_default_uses_dedicated_memory_including_ten_gib() {
+        use LowVramStrategy as S;
+        assert_eq!(default_for_adapter(0), S::Default);
+        assert_eq!(default_for_adapter(8 << 30), S::DelusionFix);
+        assert_eq!(default_for_adapter(10 << 30), S::DelusionFix);
+        assert_eq!(default_for_adapter((10 << 30) + 1), S::Default);
+        assert_eq!(default_for_adapter(12 << 30), S::Default);
     }
 
     #[test]

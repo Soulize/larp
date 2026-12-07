@@ -316,13 +316,14 @@ fn env_choice(o: &Start, raw: &str) -> String {
     }
 }
 
-fn configured_value(o: &Start, kept: Option<&str>) -> &'static str {
+fn configured_value(o: &Start, kept: Option<&str>) -> Option<&'static str> {
     if o.key == "low_vram_strategy" {
-        return larp_gpu::cardmem::LowVramStrategy::parse(kept.unwrap_or_default()).as_str();
+        // With no saved choice, the GPU selects the hardware default.
+        return kept.map(|raw| larp_gpu::cardmem::LowVramStrategy::parse(raw).as_str());
     }
-    o.values.iter()
+    Some(o.values.iter()
         .find(|(value, _)| kept == Some(*value))
-        .unwrap_or(&o.values[0]).0
+        .unwrap_or(&o.values[0]).0)
 }
 
 /// Apply the saved startup choices, or their defaults, before the advisor,
@@ -335,7 +336,7 @@ pub fn apply_start_defaults(settings: &std::path::Path) {
         if start_env(o).is_some() {
             continue;
         }
-        let value = configured_value(o, values.get(o.key).map(String::as_str));
+        let Some(value) = configured_value(o, values.get(o.key).map(String::as_str)) else { continue };
         // SAFETY: called by larp run before worker threads or graphics setup.
         unsafe { std::env::set_var(var, value) };
         set_by_menu(var);
@@ -364,7 +365,8 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Controls => controls_value(o.key),
     };
     if o.key == "low_vram_strategy" {
-        let kept = configured_value(o, kept.as_deref());
+        let kept = configured_value(o, kept.as_deref())
+            .unwrap_or_else(|| larp_gpu::cardmem::strategy().as_str());
         return o.values.iter().position(|(v, _)| *v == kept).unwrap_or(0);
     }
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
@@ -412,7 +414,13 @@ pub(super) fn pending(s: &State, i: usize) -> bool {
         return false;
     }
     let o = &STARTS[i];
-    let running = start_env(o).unwrap_or_else(|| o.values[0].0.to_owned());
+    let running = start_env(o).unwrap_or_else(|| {
+        if o.key == "low_vram_strategy" {
+            larp_gpu::cardmem::strategy().as_str().to_owned()
+        } else {
+            o.values[0].0.to_owned()
+        }
+    });
     env_choice(o, &running) != o.values[current(s, i)].0
 }
 
@@ -435,7 +443,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
+        Store::Menu => {
+            // "default" is an explicit strategy as well as a possible hardware default.
+            let keep = o.key == "low_vram_strategy" || (to != default_of(o) && !value.is_empty());
+            menu::set_value(s, o.key, keep.then_some(value));
+        }
         Store::Controls => {
             if let Err(e) = set_controls_value(o.key, value) {
                 println!("settings       menu: controls.ini not written ({e})");
@@ -716,15 +728,14 @@ mod tests {
             ("mfg_unlocker", "1", "0"),
             ("fg_backend", "streamline", "ngx"),
             ("hdr", "0", "1"),
-            ("low_vram_strategy", "default", "extreme"),
             ("pipeline_wait_ms", "8", "0"),
             ("dstorage_io", "handles", "direct"),
             ("dstorage_workers", "auto", "12"),
         ] {
             let i = start(key).expect("startup option");
             assert!(has_start_default(i));
-            assert_eq!(configured_value(&STARTS[i], None), default);
-            assert_eq!(configured_value(&STARTS[i], Some(alternative)), alternative);
+            assert_eq!(configured_value(&STARTS[i], None), Some(default));
+            assert_eq!(configured_value(&STARTS[i], Some(alternative)), Some(alternative));
         }
     }
 
@@ -735,9 +746,9 @@ mod tests {
         assert!(has_start_default(i));
         assert_eq!(option.first, Some("LARP_LOW_VRAM_STRATEGY"));
         assert_eq!(option.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["default", "delusionfix", "mem-only", "extreme"]);
-        assert_eq!(configured_value(option, None), "default");
+        assert_eq!(configured_value(option, None), None);
         for (raw, expected) in [("Default", "default"), ("DelusionFix", "delusionfix"), ("mem-only", "mem-only"), ("extreme", "extreme"), ("invalid", "default")] {
-            assert_eq!(configured_value(option, Some(raw)), expected);
+            assert_eq!(configured_value(option, Some(raw)), Some(expected));
             assert_eq!(env_choice(option, raw), expected);
         }
     }
