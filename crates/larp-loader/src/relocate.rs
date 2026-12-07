@@ -85,6 +85,40 @@ struct Layout {
     pointers: Vec<u32>,
 }
 
+/// Sorted `(begin_rva, end_rva)` function entries from the mapped PE32+
+/// image's exception directory (`.pdata`).
+///
+/// # Safety
+/// `base` is a mapped PE32+ image.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) unsafe fn pdata_functions(base: usize) -> Option<Vec<(u32, u32)>> {
+    // SAFETY: the headers of a mapped image, each read inside its first
+    // page or where the headers say directory 3 (`.pdata`) lies.
+    unsafe {
+        let u16_at = |at: usize| ((base + at) as *const u16).read_unaligned();
+        let u32_at = |at: usize| ((base + at) as *const u32).read_unaligned();
+        if u16_at(0) != 0x5A4D {
+            return None;
+        }
+        let pe = u32_at(0x3C) as usize;
+        if u32_at(pe) != 0x4550 || u16_at(pe + 24) != 0x20B {
+            return None;
+        }
+        let optional = pe + 24;
+        let table = u32_at(optional + 112 + 8 * 3);
+        let size = u32_at(optional + 112 + 8 * 3 + 4);
+        if table == 0 || size < 12 {
+            return Some(Vec::new());
+        }
+        let mut functions: Vec<(u32, u32)> = (0..size as usize / 12)
+            .map(|i| (u32_at(table as usize + 12 * i), u32_at(table as usize + 12 * i + 4)))
+            .filter(|&(b, e)| b < e)
+            .collect();
+        functions.sort_unstable();
+        Some(functions)
+    }
+}
+
 /// # Safety
 /// `base` is a mapped PE32+ image.
 unsafe fn layout(base: usize) -> Option<Layout> {

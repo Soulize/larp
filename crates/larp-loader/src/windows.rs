@@ -419,6 +419,11 @@ impl LoadedImage {
     /// Runs title code. Imports must be bound first, and the DLLs this one
     /// depends on attached.
     pub unsafe fn attach(&self) -> Result<()> {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: image is mapped and no code inside it has executed yet.
+        unsafe {
+            crate::console_insn_rewrite::patch_image(self.base(), &self.info);
+        }
         // SAFETY: forwarded from the caller.
         if unsafe { self.notify(DLL_PROCESS_ATTACH, true, std::ptr::null_mut()) } == Some(0) {
             bail!("DllMain returned FALSE");
@@ -479,6 +484,11 @@ impl LoadedImage {
     ) -> Result<std::thread::JoinHandle<Result<u32>>> {
         if self.info.entry_rva == 0 {
             bail!("image has no entry point");
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: image is mapped, hooks/relocations are installed, and no title thread has started yet.
+        unsafe {
+            crate::console_insn_rewrite::patch_image(self.base(), &self.info);
         }
         let stack = usize::try_from(self.info.stack_reserve)
             .unwrap_or(usize::MAX)
