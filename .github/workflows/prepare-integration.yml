@@ -18,8 +18,8 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git fetch https://github.com/larpcity/larp.git main
-          git fetch https://github.com/larpcity/larp.git refs/pull/667/head:refs/remotes/upstream/pr-667
+          git fetch --no-tags https://github.com/larpcity/larp.git main
+          git fetch --no-tags https://github.com/larpcity/larp.git refs/pull/667/head:refs/remotes/upstream/pr-667
           git switch --detach 993f5f9e47a878722c760768ec3170e405927245
           git merge --no-commit --no-ff 6ef5191d8843790b4d8072820bdcdd64d4307106 || test -n "$(git diff --name-only --diff-filter=U)"
           python3 - <<'PY'
@@ -203,6 +203,7 @@ jobs:
           transform(p,lambda s: regions(s,[lambda a,b:a+"\n".join(line for line in b.splitlines() if "LARP_QUAD_VARIANT_WAIT" in line)+"\n",storage_docs]))
           
           PY
+          git restore --source=993f5f9e47a878722c760768ec3170e405927245 --staged --worktree .github/workflows/ci.yml
           git add -u
           test -z "$(git diff --name-only --diff-filter=U)"
           git diff --cached --check
