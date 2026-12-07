@@ -3,10 +3,10 @@ param([switch]$IncludeFull)
 $ErrorActionPreference = 'Stop'
 
 $version = (Get-Content -LiteralPath 'VERSION' -Raw).Trim()
-$runtimeVersion = 'v1.2.0'
+$runtimeVersion = 'v1.2.1'
 $runtimeName = "larp-$runtimeVersion-windows-FULL.zip"
-$runtimeUrl = "https://github.com/gamingwithhomie/larp/releases/download/$runtimeVersion/$runtimeName"
-$runtimeHash = '07B2714965BA22CD8380D6C37F1D84743DE2919976A6185D3BE79D4A0A95BFD2'
+$runtimeUrl = "https://github.com/larpcity/larp/releases/download/$runtimeVersion/$runtimeName"
+$runtimeHash = 'FEEC202E0657F18E2F76F6723FB62E2AE581B36625B145F5BDDB6CD85B21E35D'
 $name = "oh-my-larp-v$version-windows-nvidia"
 
 $work = Join-Path $env:RUNNER_TEMP 'larp-dualsense-hdr-package'
