@@ -3088,8 +3088,11 @@ pub(crate) fn for_streamline(enabled: bool, inputs: Option<Inputs>) -> Option<Fo
     });
     let Some(view) = view else {
         NO_CAMERA.fetch_add(1, Relaxed);
-        once!(warn, camera_available = inputs.camera.is_some(),
-            "Streamline: frame generation needs a valid camera matching this upscaler dispatch");
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Relaxed) {
+            tracing::warn!(camera_available = inputs.camera.is_some(),
+                "Streamline: frame generation needs a valid camera matching this upscaler dispatch");
+        }
         return None;
     };
     TITLE_FRAMES.fetch_add(1, Relaxed);
