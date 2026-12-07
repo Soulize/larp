@@ -110,6 +110,8 @@
         "look.start.advisor.label": "Porady przy starcie",
         "look.start.card_budget.about": "Pamięć karty, którą bierze pod uwagę warstwa, gdy jest mniejsza niż systemowa.",
         "look.start.card_budget.label": "Limit VRAM",
+        "look.start.low_vram_strategy.about": "Domyślna: alokacja i odzyskiwanie pamięci z projektu źródłowego. DelusionFix: jego alokacja dla małej ilości VRAM i szybsze odzyskiwanie. mem-only: alokacja i odzyskiwanie według #393. extreme: alokacja według #393 i odzyskiwanie według DelusionFix. Wszystkie opcje zachowują pięć poziomów pul tekstur z #1017. Uruchom ponownie, aby zastosować.",
+        "look.start.low_vram_strategy.label": "Strategia dla małej ilości VRAM",
         "look.start.controls.about": "Jakich urządzeń używa warstwa: Auto (pad oraz klawiatura/mysz razem), tylko klawiatura i mysz lub tylko pad. Zaczyna działać przy następnym uruchomieniu.",
         "look.start.controls.label": "Tryb sterowania",
         "look.start.display_mode.about": "Okno lub pełny ekran bez ramek, od razu i przy każdym starcie. Alt+Enter też przełącza w trakcie gry.",

@@ -111,6 +111,8 @@
         "look.start.advisor.label": "Başlangıç tavsiyeleri",
         "look.start.card_budget.about": "Sistemdekinden düşükse katmanın esas aldığı kart belleği.",
         "look.start.card_budget.label": "VRAM sınırı",
+        "look.start.low_vram_strategy.about": "Varsayılan: ana projenin bellek ayırma ve geri kazanma politikası. DelusionFix: düşük VRAM için bellek ayırma ve daha hızlı geri kazanma. mem-only: #393 bellek ayırma ve geri kazanma. extreme: #393 bellek ayırma ve DelusionFix geri kazanma. Tüm seçenekler #1017'nin beş kademeli doku havuzlarını korur. Uygulamak için yeniden başlatın.",
+        "look.start.low_vram_strategy.label": "Düşük VRAM stratejisi",
         "look.start.controls.about": "Katmanın kullandığı giriş aygıtları: Otomatik (oyun kolu ile klavye/fare birlikte), yalnızca Klavye ve Fare veya yalnızca Oyun Kolu. Sonraki başlatmada geçerli olur.",
         "look.start.controls.label": "Giriş modu",
         "look.start.display_mode.about": "Pencere veya kenarlıksız tam ekran, hemen ve her başlangıçta. Alt+Enter oyun sırasında da değiştirir.",
