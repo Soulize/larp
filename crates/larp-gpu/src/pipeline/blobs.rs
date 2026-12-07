@@ -523,6 +523,7 @@ struct Counts {
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    dropped: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -548,6 +549,7 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -733,6 +735,10 @@ impl QueueBudget {
         *used = next;
         Some(QueueReservation { used: self.used.clone(), bytes })
     }
+
+    fn has_room(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+    }
 }
 
 /// Owns the reservation through send failure, receiver shutdown and write
@@ -751,6 +757,10 @@ impl Drop for QueueReservation {
 
 static WRITER_BUDGET: std::sync::LazyLock<QueueBudget> =
     std::sync::LazyLock::new(|| QueueBudget::new(MAX_QUEUE_BYTES));
+
+pub(super) fn budget_has_room() -> bool {
+    WRITER_BUDGET.has_room()
+}
 
 /// A queued write owns its pending-map entry and reservation until completion.
 struct QueuedEntry {
@@ -795,6 +805,7 @@ fn keep_with_budget(store: &Store, budget: &QueueBudget, name: &str, blob: Arc<[
         return true;
     }
     let Some(reservation) = budget.reserve(blob.len()) else {
+        COUNTS.dropped.fetch_add(1, Relaxed);
         return false;
     };
     let Some(sender) = writer() else {
@@ -969,6 +980,7 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+        dropped = COUNTS.dropped.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         writes = %COUNTS.write.text(),
