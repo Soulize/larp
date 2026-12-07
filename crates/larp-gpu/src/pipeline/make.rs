@@ -256,6 +256,16 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// Whether this pipeline includes a mesh shader stage.
+    ///
+    /// Mesh PSO creations can take hundreds of milliseconds even on disk-cache hits
+    /// (observed p95 419 ms / ~13 frames at 30 FPS on RTX 4080), so when the opt-in
+    /// `LARP_PIPELINE_WAIT_MULTI_DROP` flag is enabled alongside `LARP_PIPELINE_WAIT_MS`,
+    /// non-lasting mesh pipelines stay `SkipInFlight` across frames while background
+    /// workers complete them.
+    fn is_mesh(&self) -> bool {
+        self.shaders.iter().any(|s| s.stage == "mesh")
+    }
 
     /// Whether what a draw or dispatch with it would have written can be
     /// lost for good when it is dropped ([`wait_lasting`]): a dispatch's
@@ -544,10 +554,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             match run_budgeted_wait(
                 p.lasting(),
                 p.base.is_some(),
+                p.is_mesh(),
                 &p.dropped_frame,
                 frame,
                 pipeline_wait_budget(),
                 quad_variant_waits(),
+                pipeline_wait_multi_drop(),
                 |budget| wait_budgeted(p, frame, budget),
                 || p.made.get().is_some(),
             ) {
@@ -558,9 +570,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // budget so normal pipelines keep the full budget.
                 }
                 BudgetedWait::SkipInFlight => {
-                    // Already queued and dropped earlier in this frame: return `None`
-                    // immediately (0 us) without spending more frame budget or
-                    // escalating into a same-frame `wait_for` / inline `claim()`.
+                    // Already queued and dropped earlier: return `None` immediately (0 us)
+                    // without burning another wait-budget slice or escalating into `wait_for`
+                    // / inline `claim()` while a background worker finishes the PSO.
                 }
                 BudgetedWait::Wait(_) => {
                     // `run_budgeted_wait` already ran `wait_budgeted` and recorded
@@ -599,22 +611,27 @@ enum BudgetedWait {
 ///   skip the budget under `LARP_PIPELINE_WAIT_MS` (#1277) because
 ///   `draw::State::quad_pipeline` falls back to the base pipeline.
 /// - Without `LARP_PIPELINE_WAIT_MS` (unset or `0`), all other pipelines use
-///   `DefaultPath`.
+///   `DefaultPath` even if `LARP_PIPELINE_WAIT_MULTI_DROP` is set.
 /// - Under `LARP_PIPELINE_WAIT_MS > 0`:
 ///   - First miss (`dropped_frame == u64::MAX`) spends up to `budget` so fast
-///     PSOs still complete in-frame.
+///     PSOs still complete in-frame with zero pop-in.
 ///   - Same-frame repeats (`frame <= dropped_frame`, also guarding a 1-frame
-///     stale read across `ORIGIN`) take `SkipInFlight` instead of escalating to
-///     same-frame `wait_for` / inline `claim()`.
-///   - Later frames (`frame > dropped_frame`) fall back to `DefaultPath` to
-///     preserve Issue #335 cross-frame protection for unknown one-time passes.
+///     stale read across `ORIGIN`) take `SkipInFlight` at 0 us.
+///   - Later frames (`frame > dropped_frame`): when `multi_drop_mesh` is true
+///     (`LARP_PIPELINE_WAIT_MULTI_DROP=1`, default off) and `is_mesh` is true,
+///     in-flight mesh pipelines stay on `SkipInFlight` (0 us) while background
+///     workers finish `p.make()`. All other pipelines (non-mesh VS+PS graphics,
+///     and mesh when `LARP_PIPELINE_WAIT_MULTI_DROP` is off) fall back to
+///     `DefaultPath` to preserve Issue #335 protection.
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
+    is_mesh: bool,
     dropped_frame: u64,
     frame: u64,
     budget: Option<Duration>,
     quad_variant_waits: bool,
+    multi_drop_mesh: bool,
 ) -> BudgetedWait {
     if lasting {
         return BudgetedWait::DefaultPath;
@@ -625,7 +642,7 @@ fn budgeted_wait(
     match budget {
         Some(_) if is_quad_variant => BudgetedWait::SkipQuadVariant,
         Some(d) if dropped_frame == u64::MAX => BudgetedWait::Wait(d),
-        Some(_) if frame <= dropped_frame => BudgetedWait::SkipInFlight,
+        Some(_) if frame <= dropped_frame || (multi_drop_mesh && is_mesh) => BudgetedWait::SkipInFlight,
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -651,8 +668,9 @@ fn quad_variant_waits() -> bool {
 /// Records the earliest frame in which a pipeline missed its budgeted wait.
 /// Uses `fetch_min` against the `u64::MAX` sentinel so out-of-order concurrent
 /// misses across an `ORIGIN` boundary converge monotonically to the minimum
-/// missed frame, ensuring same-frame repeats take `SkipInFlight` while later
-/// frames still fall back to `DefaultPath` (#335).
+/// missed frame, ensuring same-frame repeats (and opt-in cross-frame mesh
+/// retries) take `SkipInFlight` while later-frame non-mesh graphics still fall
+/// back to `DefaultPath` (#335).
 fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
     dropped_frame.fetch_min(frame, Ordering::AcqRel);
 }
@@ -660,23 +678,28 @@ fn record_budget_miss(dropped_frame: &AtomicU64, frame: u64) {
 /// Evaluates [`budgeted_wait`] against a pipeline's `dropped_frame` atomic,
 /// invokes `wait_fn` on `BudgetedWait::Wait`, and records the miss via
 /// [`record_budget_miss`] if `is_ready()` is still false afterward.
+#[allow(clippy::too_many_arguments)]
 fn run_budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
+    is_mesh: bool,
     dropped_frame: &AtomicU64,
     frame: u64,
     budget: Option<Duration>,
     quad_variant_waits: bool,
+    multi_drop_mesh: bool,
     wait_fn: impl FnOnce(Duration),
     is_ready: impl FnOnce() -> bool,
 ) -> BudgetedWait {
     let action = budgeted_wait(
         lasting,
         is_quad_variant,
+        is_mesh,
         dropped_frame.load(Ordering::Acquire),
         frame,
         budget,
         quad_variant_waits,
+        multi_drop_mesh,
     );
     if let BudgetedWait::Wait(d) = action {
         wait_fn(d);
@@ -693,7 +716,11 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// non-lasting graphics pipelines. Without `LARP_PIPELINE_WAIT_MULTI_DROP`,
+/// all pipelines still escalate to `DefaultPath` / `wait_for` on subsequent
+/// frames (#335). When `LARP_PIPELINE_WAIT_MULTI_DROP=1` is also set,
+/// non-lasting mesh pipelines stay `SkipInFlight` across frames while
+/// background workers complete them. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -705,6 +732,28 @@ fn pipeline_wait_budget() -> Option<Duration> {
             );
         }
         budget
+    })
+}
+
+fn parse_multi_drop(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Opt-in companion to `LARP_PIPELINE_WAIT_MS > 0` (`LARP_PIPELINE_WAIT_MULTI_DROP=1`,
+/// default off): keeps non-lasting mesh shader pipelines on `BudgetedWait::SkipInFlight`
+/// (0 us) across frames while background workers build them, instead of escalating to
+/// `DefaultPath` on frame N+1. Non-mesh graphics (`VS+PS`) and `lasting` pipelines
+/// always keep `DefaultPath` on later frames (#335).
+fn pipeline_wait_multi_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: in-flight mesh pipelines stay non-blocking across frames under LARP_PIPELINE_WAIT_MS (LARP_PIPELINE_WAIT_MULTI_DROP)"
+            );
+        }
+        on
     })
 }
 
@@ -2198,42 +2247,133 @@ mod tests {
     }
 
     #[test]
+    fn parse_multi_drop_handles_opt_in_values() {
+        assert!(!parse_multi_drop(None));
+        for off in ["0", "0 ", " 0", "", " ", "off", "OFF", "false", "no", "invalid"] {
+            assert!(!parse_multi_drop(Some(off)), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "True", "yes", "YES"] {
+            assert!(parse_multi_drop(Some(on)), "{on:?}");
+        }
+    }
+
+    #[test]
     fn quad_mask_variants_skip_wait_budget_and_same_frame_retries_skip_in_flight() {
         let b = Some(Duration::from_millis(8));
-        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
+        // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path
+        // regardless of `is_mesh` or `multi_drop_mesh`.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_frame in [u64::MAX, 10, 11] {
-                    assert_eq!(
-                        budgeted_wait(lasting, is_quad, dropped_frame, 11, None, true),
-                        BudgetedWait::DefaultPath
-                    );
+                for is_mesh in [false, true] {
+                    for multi_drop in [false, true] {
+                        for dropped_frame in [u64::MAX, 10, 11] {
+                            assert_eq!(
+                                budgeted_wait(lasting, is_quad, is_mesh, dropped_frame, 11, None, true, multi_drop),
+                                BudgetedWait::DefaultPath
+                            );
+                        }
+                    }
                 }
             }
         }
         // Lasting pipelines always keep the default wait path.
         for is_quad in [false, true] {
-            for dropped_frame in [u64::MAX, 10, 11] {
-                assert_eq!(
-                    budgeted_wait(true, is_quad, dropped_frame, 11, b, true),
-                    BudgetedWait::DefaultPath
-                );
+            for is_mesh in [false, true] {
+                for multi_drop in [false, true] {
+                    for dropped_frame in [u64::MAX, 10, 11] {
+                        assert_eq!(
+                            budgeted_wait(true, is_quad, is_mesh, dropped_frame, 11, b, true, multi_drop),
+                            BudgetedWait::DefaultPath
+                        );
+                    }
+                }
             }
         }
         // Non-lasting quad_mask variants skip spending wait budget immediately (#1277).
-        assert_eq!(budgeted_wait(false, true, u64::MAX, 10, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, 10, 10, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, 10, 11, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget on first miss, skip repeats in the
-        // same frame (and 1-frame stale reads across ORIGIN), and fall back to DefaultPath
-        // on strictly later frames to preserve Issue #335 cross-frame protection.
+        for is_mesh in [false, true] {
+            for multi_drop in [false, true] {
+                assert_eq!(
+                    budgeted_wait(false, true, is_mesh, u64::MAX, 10, b, true, multi_drop),
+                    BudgetedWait::SkipQuadVariant
+                );
+                assert_eq!(
+                    budgeted_wait(false, true, is_mesh, 10, 10, b, true, multi_drop),
+                    BudgetedWait::SkipQuadVariant
+                );
+                assert_eq!(
+                    budgeted_wait(false, true, is_mesh, 10, 11, b, true, multi_drop),
+                    BudgetedWait::SkipQuadVariant
+                );
+            }
+        }
+        // Normal non-mesh graphics pipelines spend budget on first miss, skip repeats
+        // in the same frame (and 1-frame stale reads across ORIGIN), and fall back to
+        // DefaultPath on strictly later frames regardless of `multi_drop_mesh` (#335).
+        for multi_drop in [false, true] {
+            assert_eq!(
+                budgeted_wait(false, false, false, u64::MAX, 10, b, true, multi_drop),
+                BudgetedWait::Wait(Duration::from_millis(8))
+            );
+            assert_eq!(budgeted_wait(false, false, false, 10, 10, b, true, multi_drop), BudgetedWait::SkipInFlight);
+            assert_eq!(budgeted_wait(false, false, false, 11, 10, b, true, multi_drop), BudgetedWait::SkipInFlight);
+            assert_eq!(budgeted_wait(false, false, false, 10, 11, b, true, multi_drop), BudgetedWait::DefaultPath);
+        }
+    }
+
+    #[test]
+    fn mesh_pipelines_skip_in_flight_across_frames_only_when_multi_drop_enabled() {
+        let b = Some(Duration::from_millis(8));
+        // Default (`multi_drop_mesh = false`): identical to #1642 — mesh pipelines
+        // spend budget on first miss, skip same-frame repeats, and escalate to
+        // `DefaultPath` on later frames (#335).
         assert_eq!(
-            budgeted_wait(false, false, u64::MAX, 10, b, true),
+            budgeted_wait(false, false, true, u64::MAX, 10, b, false, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, 10, 10, b, true), BudgetedWait::SkipInFlight);
-        assert_eq!(budgeted_wait(false, false, 11, 10, b, true), BudgetedWait::SkipInFlight);
-        assert_eq!(budgeted_wait(false, false, 10, 11, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, 10, 10, b, false, false), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, true, 10, 11, b, false, false), BudgetedWait::DefaultPath);
+
+        // Opt-in (`multi_drop_mesh = true`): mesh pipelines still spend budget on first
+        // miss (0 pop-in for fast mesh PSOs), then stay `SkipInFlight` across frames.
+        assert_eq!(
+            budgeted_wait(false, false, true, u64::MAX, 10, b, false, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, true, 10, 10, b, false, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, true, 10, 11, b, false, true), BudgetedWait::SkipInFlight);
+        assert_eq!(budgeted_wait(false, false, true, 10, 25, b, false, true), BudgetedWait::SkipInFlight);
+
+        // Non-mesh graphics pipelines, lasting pipelines, and unset wait budget always
+        // fall back to `DefaultPath` even when `multi_drop_mesh = true`.
+        assert_eq!(budgeted_wait(false, false, false, 10, 11, b, false, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, true, 10, 11, b, false, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, true, 10, 11, None, false, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn pending_is_mesh_classifies_mesh_and_quad_variants() {
+        let mk_shader = |stage: &'static str, hash: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: hash.to_owned(),
+                container: Default::default(),
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+            })
+        };
+        let mesh_ps = Arc::new(Pending::new(vec![mk_shader("mesh", "m1"), mk_shader("pixel", "p1")], None));
+        let mesh_only = pending("mesh", "m_only");
+        let mesh_quad = Pending::quad_of(&mesh_ps);
+        let vs_ps = Arc::new(Pending::new(vec![mk_shader("vertex", "v1"), mk_shader("pixel", "p2")], None));
+        let vs_quad = Pending::quad_of(&vs_ps);
+        let compute = pending("compute", "c1");
+
+        assert!(mesh_ps.is_mesh());
+        assert!(mesh_only.is_mesh());
+        assert!(mesh_quad.is_mesh());
+        assert!(!vs_ps.is_mesh());
+        assert!(!vs_quad.is_mesh());
+        assert!(!compute.is_mesh());
     }
 
     #[test]
@@ -2249,23 +2389,25 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_frame in [u64::MAX, 10, 11] {
-                assert_eq!(
-                    budgeted_wait(false, true, dropped_frame, 11, budget, false),
-                    BudgetedWait::SkipQuadVariant
-                );
-                // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(
-                    budgeted_wait(true, true, dropped_frame, 11, budget, false),
-                    BudgetedWait::DefaultPath
-                );
+            for multi_drop in [false, true] {
+                for dropped_frame in [u64::MAX, 10, 11] {
+                    assert_eq!(
+                        budgeted_wait(false, true, false, dropped_frame, 11, budget, false, multi_drop),
+                        BudgetedWait::SkipQuadVariant
+                    );
+                    // A lasting variant (a bake target) keeps the default wait.
+                    assert_eq!(
+                        budgeted_wait(true, true, false, dropped_frame, 11, budget, false, multi_drop),
+                        BudgetedWait::DefaultPath
+                    );
+                }
             }
         }
         // Other pipelines are unchanged by it.
-        assert_eq!(budgeted_wait(false, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
-        assert_eq!(budgeted_wait(true, false, u64::MAX, 10, None, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, false, false, u64::MAX, 10, None, false, false), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(true, false, false, u64::MAX, 10, None, false, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, u64::MAX, 10, b, false),
+            budgeted_wait(false, false, false, u64::MAX, 10, b, false, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }
@@ -2296,10 +2438,12 @@ mod tests {
             run_budgeted_wait(
                 fast.lasting(),
                 fast.base.is_some(),
+                fast.is_mesh(),
                 &fast.dropped_frame,
                 10,
                 b,
                 false,
+                true,
                 |_| waited += 1,
                 || true,
             ),
@@ -2308,93 +2452,252 @@ mod tests {
         assert_eq!(waited, 1);
         assert_eq!(fast.dropped_frame.load(Ordering::Acquire), u64::MAX);
 
-        // 2. First miss on frame 10 records `10`; concurrent/later `fetch_min`
-        //    preserves `10`; same-frame repeat returns `SkipInFlight` without
-        //    re-waiting; next frame escalates to `DefaultPath` (#335).
-        let slow = pending("vertex", "v_slow");
-        let mut wait_calls = 0usize;
+        // 2. Non-mesh graphics: first miss on frame 10 records `10`, concurrent `fetch_min`
+        //    preserves `10`, same-frame repeat returns `SkipInFlight`, next frame escalates
+        //    to `DefaultPath` (#335) even when `multi_drop = true`.
+        let slow_gfx = pending("vertex", "v_slow");
+        let mut gfx_waits = 0usize;
         assert_eq!(
             run_budgeted_wait(
-                slow.lasting(),
-                slow.base.is_some(),
-                &slow.dropped_frame,
+                slow_gfx.lasting(),
+                slow_gfx.base.is_some(),
+                slow_gfx.is_mesh(),
+                &slow_gfx.dropped_frame,
                 10,
                 b,
                 false,
-                |_| wait_calls += 1,
+                true,
+                |_| gfx_waits += 1,
                 || false,
             ),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(wait_calls, 1);
-        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+        assert_eq!(gfx_waits, 1);
+        assert_eq!(slow_gfx.dropped_frame.load(Ordering::Acquire), 10);
 
-        // Concurrent miss on a newer frame must not overwrite the earliest frame.
-        record_budget_miss(&slow.dropped_frame, 11);
-        assert_eq!(slow.dropped_frame.load(Ordering::Acquire), 10);
+        record_budget_miss(&slow_gfx.dropped_frame, 11);
+        assert_eq!(slow_gfx.dropped_frame.load(Ordering::Acquire), 10);
 
-        // Same-frame repeat skips immediately (0 us, wait_fn not called).
         assert_eq!(
             run_budgeted_wait(
-                slow.lasting(),
-                slow.base.is_some(),
-                &slow.dropped_frame,
+                slow_gfx.lasting(),
+                slow_gfx.base.is_some(),
+                slow_gfx.is_mesh(),
+                &slow_gfx.dropped_frame,
                 10,
                 b,
                 false,
-                |_| wait_calls += 1,
+                true,
+                |_| gfx_waits += 1,
                 || false,
             ),
             BudgetedWait::SkipInFlight
         );
-        assert_eq!(wait_calls, 1);
+        assert_eq!(gfx_waits, 1);
 
-        // Next frame escalates to DefaultPath (#335).
         assert_eq!(
             run_budgeted_wait(
-                slow.lasting(),
-                slow.base.is_some(),
-                &slow.dropped_frame,
+                slow_gfx.lasting(),
+                slow_gfx.base.is_some(),
+                slow_gfx.is_mesh(),
+                &slow_gfx.dropped_frame,
                 11,
                 b,
                 false,
-                |_| wait_calls += 1,
+                true,
+                |_| gfx_waits += 1,
                 || false,
             ),
             BudgetedWait::DefaultPath
         );
-        assert_eq!(wait_calls, 1);
+        assert_eq!(gfx_waits, 1);
+
+        // 3. Mesh pipeline with `multi_drop = false` (default): escalates to `DefaultPath`
+        //    on frame 11, identical to #1642.
+        let mesh_default = pending("mesh", "m_default");
+        let mut mesh_default_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                mesh_default.lasting(),
+                mesh_default.base.is_some(),
+                mesh_default.is_mesh(),
+                &mesh_default.dropped_frame,
+                10,
+                b,
+                false,
+                false,
+                |_| mesh_default_waits += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(mesh_default_waits, 1);
+        assert_eq!(
+            run_budgeted_wait(
+                mesh_default.lasting(),
+                mesh_default.base.is_some(),
+                mesh_default.is_mesh(),
+                &mesh_default.dropped_frame,
+                10,
+                b,
+                false,
+                false,
+                |_| mesh_default_waits += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                mesh_default.lasting(),
+                mesh_default.base.is_some(),
+                mesh_default.is_mesh(),
+                &mesh_default.dropped_frame,
+                11,
+                b,
+                false,
+                false,
+                |_| mesh_default_waits += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(mesh_default_waits, 1);
+
+        // 4. Mesh pipeline with `multi_drop = true` (opt-in): first miss on frame 10
+        //    records `10`, then stays `SkipInFlight` across frames 10, 11, and 25.
+        let slow_mesh = pending("mesh", "m_slow");
+        let mut mesh_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                slow_mesh.lasting(),
+                slow_mesh.base.is_some(),
+                slow_mesh.is_mesh(),
+                &slow_mesh.dropped_frame,
+                10,
+                b,
+                false,
+                true,
+                |_| mesh_waits += 1,
+                || false,
+            ),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(mesh_waits, 1);
+        assert_eq!(slow_mesh.dropped_frame.load(Ordering::Acquire), 10);
+
+        for frame in [10, 11, 25] {
+            assert_eq!(
+                run_budgeted_wait(
+                    slow_mesh.lasting(),
+                    slow_mesh.base.is_some(),
+                    slow_mesh.is_mesh(),
+                    &slow_mesh.dropped_frame,
+                    frame,
+                    b,
+                    false,
+                    true,
+                    |_| mesh_waits += 1,
+                    || false,
+                ),
+                BudgetedWait::SkipInFlight
+            );
+        }
+        assert_eq!(mesh_waits, 1);
+
+        // 5. Lasting pipeline stays `DefaultPath` on frame 10 without recording `dropped_frame`.
+        let lasting = pending("compute", "c_lasting");
+        let mut lasting_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                lasting.lasting(),
+                lasting.base.is_some(),
+                lasting.is_mesh(),
+                &lasting.dropped_frame,
+                10,
+                b,
+                false,
+                true,
+                |_| lasting_waits += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(lasting_waits, 0);
+        assert_eq!(lasting.dropped_frame.load(Ordering::Acquire), u64::MAX);
     }
 
     #[test]
     fn out_of_order_budget_misses_preserve_earliest_frame() {
         let b = Some(Duration::from_millis(8));
-        let p = pending("vertex", "v_race");
+        let gfx = pending("vertex", "v_race");
 
         // Thread B finishes first at frame 11 across an `ORIGIN` boundary, then
         // Thread A (which entered earlier at frame 10) finishes and records 10.
-        record_budget_miss(&p.dropped_frame, 11);
-        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 11);
-        record_budget_miss(&p.dropped_frame, 10);
-        assert_eq!(p.dropped_frame.load(Ordering::Acquire), 10);
+        record_budget_miss(&gfx.dropped_frame, 11);
+        assert_eq!(gfx.dropped_frame.load(Ordering::Acquire), 11);
+        record_budget_miss(&gfx.dropped_frame, 10);
+        assert_eq!(gfx.dropped_frame.load(Ordering::Acquire), 10);
 
-        // A subsequent call on frame 11 must now observe `11 > 10` and escalate
-        // to `DefaultPath` (#335) rather than skipping an extra frame.
-        let mut wait_calls = 0usize;
+        // Non-mesh graphics on frame 11 must observe `11 > 10` and escalate to
+        // `DefaultPath` (#335) even with `multi_drop = true`.
+        let mut gfx_waits = 0usize;
         assert_eq!(
             run_budgeted_wait(
-                p.lasting(),
-                p.base.is_some(),
-                &p.dropped_frame,
+                gfx.lasting(),
+                gfx.base.is_some(),
+                gfx.is_mesh(),
+                &gfx.dropped_frame,
                 11,
                 b,
                 false,
-                |_| wait_calls += 1,
+                true,
+                |_| gfx_waits += 1,
                 || false,
             ),
             BudgetedWait::DefaultPath
         );
-        assert_eq!(wait_calls, 0);
+        assert_eq!(gfx_waits, 0);
+
+        // Mesh pipelines also converge to earliest missed frame `10`: frame 11
+        // escalates when `multi_drop = false` (default) and stays `SkipInFlight`
+        // when `multi_drop = true` (opt-in).
+        let mesh = pending("mesh", "m_race");
+        record_budget_miss(&mesh.dropped_frame, 11);
+        record_budget_miss(&mesh.dropped_frame, 10);
+        assert_eq!(mesh.dropped_frame.load(Ordering::Acquire), 10);
+        let mut mesh_waits = 0usize;
+        assert_eq!(
+            run_budgeted_wait(
+                mesh.lasting(),
+                mesh.base.is_some(),
+                mesh.is_mesh(),
+                &mesh.dropped_frame,
+                11,
+                b,
+                false,
+                false,
+                |_| mesh_waits += 1,
+                || false,
+            ),
+            BudgetedWait::DefaultPath
+        );
+        assert_eq!(
+            run_budgeted_wait(
+                mesh.lasting(),
+                mesh.base.is_some(),
+                mesh.is_mesh(),
+                &mesh.dropped_frame,
+                11,
+                b,
+                false,
+                true,
+                |_| mesh_waits += 1,
+                || false,
+            ),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(mesh_waits, 0);
     }
 
     #[test]
