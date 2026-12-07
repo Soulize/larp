@@ -841,11 +841,15 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+// A pair is reserved by its recorded list, the pending/submitted frame,
+// and finally the generation consumer until its actual GPU fence completes.
+// Only the pool itself may own an idle pair.
+const INPUT_COPY_PAIRS: usize = 3;
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -903,14 +907,25 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
     }
 }
 
-/// Our copies for a depth and a motion vector texture of the title: the
-/// ones there are if they fit, else new ones.
+/// Reserve a matching input pair until its recording and all GPU readers
+/// have released it. When all three pairs are busy, skip this frame's inputs.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    crate::slfg::reap_inputs();
+    let made_for = [depth_key, vectors_key];
+    let mut pool = held(&COPIES);
+    // Old-format pairs remain alive through their outstanding owners.
+    pool.retain(|pair| pair.made_for == made_for);
+    if let Some(copies) = pool.iter().find(|pair| Arc::strong_count(pair) == 1) {
         return Some(copies.clone());
+    }
+    if pool.len() >= INPUT_COPY_PAIRS {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("frame generation: all input copy pairs are busy; skipping this dispatch's inputs (said once)");
+        }
+        return None;
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -930,7 +945,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    pool.push(made.clone());
     Some(made)
 }
 
@@ -948,9 +963,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        remember_inputs(title_list, None);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else {
+        remember_inputs(title_list, None);
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -987,6 +1006,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    remember_inputs(title_list, Some(inputs));
+}
+
+fn remember_inputs(title_list: This, inputs: Option<Inputs>) {
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -1026,9 +1049,12 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            if let Some(current) = inputs.as_mut() {
+                // A dispatch no present took: its reset still counts.
+                current.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            }
+            // A skipped dispatch supersedes the earlier one, too.
+            *submitted = inputs;
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -2161,7 +2187,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2264,7 +2290,10 @@ pub(crate) fn present(
     if p.swap_chain != *swap_chain {
         p.swap_chain = swap_chain.clone();
     }
-    // (A frame that steps aside below records no list of ours.)
+    // Reap even when no input pair was available for this frame: otherwise
+    // a full ring could remain full because run() is never reached.
+    let finished = unsafe { p.fence.GetCompletedValue() };
+    p.retiring.retain(|(value, _)| *value > finished);
     p.land();
     // What still waits is shown in the window as it was when it was made.
     let catch_up_at = p.catch_up(host).then(Instant::now);
@@ -2375,6 +2404,7 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless_capture = if over.is_empty() { hudless } else { None };
     let hudless = hudless_capture.as_ref().map(|capture| capture.texture.clone());
+    host.order_frame_generation();
     let ran = p.run(host, CARD_KEPT, |list, _, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2866,7 +2896,7 @@ pub(crate) struct ForStreamline {
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
-    /// Held until a later present (the copies the tags name).
+    /// Held until the Streamline input-processing fence has completed.
     pub keep: Box<dyn std::any::Any + Send>,
 }
 
