@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -51,6 +51,9 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 /// into a presented texture is kept for the present ([`take_bars`]),
 /// which repaints them on the frames generated from it.
 pub(crate) const HERO_COMPOSITE: [&str; 2] = ["7affbd5bbaa830f3", "7c649c422f6208e4"];
+
+/// Captures remain readable between uses, including on Streamline's queue.
+pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// Whether draws are looked at for the colour without the interface:
 /// frame generation is on (`crate::dlssfg`), and the capture has not been
@@ -83,7 +86,6 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
-    id: u64,
     /// The host texture copied (its address).
     target: usize,
     capture: Capture,
@@ -99,7 +101,7 @@ pub(crate) struct Capture {
 
 /// The copies recorded in lists not submitted yet, and those submitted and
 /// not presented yet, in submission order.
-static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
+static HUD_PENDING: Mutex<Vec<(u64, Copied)>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -234,10 +236,14 @@ pub(crate) fn before_target_draw(
     // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy.texture, texture) };
+    // SAFETY: an open list; the source is in a copy-source layout in it.
+    // Our leased texture has no outstanding consumer; same size, one level,
+    // formats of one family. Restore a read state before another queue uses it.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy.texture, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(&copy.texture, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy.texture);
     list.hold(Box::new(copy.clone()));
@@ -245,8 +251,8 @@ pub(crate) fn before_target_draw(
     // list has run.
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, capture: copy });
+    pending.retain(|(recorded, _)| id.saturating_sub(*recorded) < 16);
+    pending.push((id, Copied { target: shown, capture: copy }));
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -429,7 +435,7 @@ fn hudless_texture(target: &ID3D12Resource) -> Option<Capture> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let texture = crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?;
+        let texture = crate::dlssfg::texture(&ours, REST)?;
         slots.push(HudlessSlot { texture, lease: Weak::new(), last_used_ms: now });
         slots.len() - 1
     } else {
@@ -466,8 +472,7 @@ pub(crate) fn submitted(id: u64) {
     }
     let copied = {
         let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
+        take_pending(&mut pending, id)
     };
     if let Some(copied) = copied {
         let mut submitted = lock(&HUD_SUBMITTED);
@@ -475,6 +480,19 @@ pub(crate) fn submitted(id: u64) {
             submitted.remove(0);
         }
         submitted.push(copied);
+    }
+}
+
+fn take_pending<T>(pending: &mut Vec<(u64, T)>, id: u64) -> Option<T> {
+    let at = pending.iter().position(|(recorded, _)| *recorded == id)?;
+    Some(pending.swap_remove(at).1)
+}
+
+/// A list reset or destruction discards its unsubmitted copy. Release the
+/// pending lease too, so abandoned recordings cannot fill the capture ring.
+pub(crate) fn discard_recording(id: u64) {
+    if id != 0 {
+        let _ = take_pending(&mut lock(&HUD_PENDING), id);
     }
 }
 
@@ -526,6 +544,25 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Capture> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_recording_releases_its_capture_lease() {
+        let abandoned = Arc::new(());
+        let abandoned_lease = Arc::downgrade(&abandoned);
+        let submitted = Arc::new(());
+        let submitted_lease = Arc::downgrade(&submitted);
+        let mut pending = vec![(1, abandoned), (2, submitted)];
+
+        let submitted = take_pending(&mut pending, 2).unwrap();
+        drop(take_pending(&mut pending, 1));
+        assert_eq!(abandoned_lease.strong_count(), 0);
+        assert_eq!(submitted_lease.strong_count(), 1);
+        assert!(take_pending(&mut pending, 1).is_none());
+        assert!(pending.is_empty());
+
+        drop(submitted);
+        assert_eq!(submitted_lease.strong_count(), 0);
+    }
 
     #[test]
     fn complement_finds_cinematic_bars_and_ignores_full_scissor() {

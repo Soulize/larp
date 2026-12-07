@@ -321,6 +321,32 @@ type Frame = (u64, bool);
 struct Submitting {
     posted: VecDeque<Frame>,
     current: Option<Frame>,
+    presenting: Option<Present>,
+}
+
+/// A frame selected for presentation, before or during the runtime call.
+struct Present {
+    frame: u64,
+    started: bool,
+}
+
+impl Submitting {
+    fn begin_present(&mut self, frame: u64) -> bool {
+        let Some(present) = self.presenting.as_mut() else { return false };
+        if present.frame != frame || present.started {
+            return false;
+        }
+        present.started = true;
+        true
+    }
+
+    /// A skipped present clears its frame without emitting an end marker.
+    fn end_present(&mut self, frame: u64) -> bool {
+        if self.presenting.as_ref().is_some_and(|present| present.frame == frame) {
+            return self.presenting.take().is_some_and(|present| present.started);
+        }
+        false
+    }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -467,29 +493,46 @@ pub(crate) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
-/// The title presents: the frame its submission ends and its present
-/// begins with, for [`present_end`]; 0 without the mode.
-pub(crate) fn present_begin() -> u64 {
-    let Some(api) = api() else { return 0 };
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+/// Select the title frame for presentation and Streamline's tags. The
+/// final copy/composition still belongs to render submission; its markers
+/// end only when [`present_begin`] is called at the runtime Present.
+pub(crate) fn present_frame() -> u64 {
+    let Some(_) = api() else { return 0 };
+    let mut submitting = submitting();
+    let (frame, ticked) = submitting.current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
-    PRESENTING.store(frame, Relaxed);
+    submitting.presenting = Some(Present { frame, started: false });
     frame
+}
+
+/// End render submission and begin Present immediately before the runtime
+/// call. Native frame generation keeps its existing handoff boundary.
+pub(crate) fn present_begin(frame: u64) {
+    if frame != 0
+        && let Some(api) = api()
+        && submitting().begin_present(frame)
+    {
+        mark(api, frame, Kind::SubmitEnd);
+        mark(api, frame, Kind::PresentStart);
+    }
 }
 
 /// The number of the frame being presented (0: none, Reflex inactive), for
 /// Streamline's tags of it (`crate::slfg`).
-static PRESENTING: AtomicU64 = AtomicU64::new(0);
-
 pub(crate) fn presenting() -> u64 {
-    if ACTIVE.load(Relaxed) { PRESENTING.load(Relaxed) } else { 0 }
+    if ACTIVE.load(Relaxed) {
+        submitting().presenting.as_ref().map_or(0, |present| present.frame)
+    } else {
+        0
+    }
 }
 
-/// The present [`present_begin`] opened has been made.
+/// Close the marked runtime Present, or discard a frame whose present was
+/// skipped. The title's final cleanup can call this after the runtime call
+/// already closed it without sending a duplicate end marker.
 pub(crate) fn present_end(frame: u64) {
     if frame != 0
+        && submitting().end_present(frame)
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
@@ -566,7 +609,25 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sleep_enabled;
+    use super::{Present, Submitting, parse_sleep_enabled};
+
+    #[test]
+    fn present_markers_cover_the_runtime_call_once() {
+        let mut submitting = Submitting::default();
+        submitting.presenting = Some(Present { frame: 7, started: false });
+        assert!(!submitting.end_present(7), "a skipped Present has no end marker");
+        assert!(submitting.presenting.is_none());
+
+        submitting.presenting = Some(Present { frame: 8, started: false });
+        assert!(!submitting.begin_present(7), "an earlier frame cannot open this Present");
+        assert!(submitting.begin_present(8));
+        assert!(!submitting.begin_present(8), "a repeated begin has no marker");
+        assert!(!submitting.end_present(7), "an earlier frame cannot close this Present");
+        assert!(submitting.end_present(8));
+        assert!(!submitting.end_present(8), "title cleanup must not repeat the runtime's end marker");
+        assert!(!submitting.begin_present(8), "a closed Present cannot reopen");
+        assert!(submitting.presenting.is_none());
+    }
 
     #[test]
     fn reflex_sleep_defaults_on_and_honors_disable_values() {
