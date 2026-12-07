@@ -6639,13 +6639,18 @@ impl<'a> Lower<'a> {
         addr: Option<&Operand>,
         data: &[Operand],
         elements: &[(u32, u32)],
-    ) -> Option<(V, Vec<(u32, u32)>)> {
+    ) -> Option<(Option<V>, Vec<(u32, u32)>)> {
         let StageIo::Cs(cs) = self.x.native.io else { return None };
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
         let j = (0..i).rev().find(|&j| insts[j].write(Reg::S(EXEC)).is_some())?;
         let Fields::Valu(cmp) = &insts[j].fields else { return None };
-        if insts[j].name() != "v_cmpx_eq_u32" {
+        if !matches!(insts[j].name(), "v_cmpx_eq_u32" | "v_cmpx_eq_i32")
+            || cmp.sdwa.is_some()
+            || cmp.dpp.is_some()
+            || cmp.neg != 0
+            || cmp.abs != 0
+        {
             return None;
         }
         let place = match cmp.src.as_slice() {
@@ -6683,11 +6688,21 @@ impl<'a> Lower<'a> {
         if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
             return None;
         }
-        let constant = |op: &Operand| -> Option<u32> {
-            let Operand::Vector { reg, .. } = *op else { return None };
-            let k = (j + 1..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
+        let j_guard = self.x.st.guards[b][j];
+        let constant_reg = |reg: u8| -> Option<u32> {
+            let k = (0..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
+            if k < j && self.x.st.guards[b][k].is_some() && self.x.st.guards[b][k] != j_guard {
+                return None;
+            }
             let Fields::Valu(mov) = &insts[k].fields else { return None };
-            if insts[k].name() != "v_mov_b32" || mov.sdwa.is_some() || mov.dpp.is_some() {
+            if insts[k].name() != "v_mov_b32"
+                || mov.sdwa.is_some()
+                || mov.dpp.is_some()
+                || mov.neg != 0
+                || mov.abs != 0
+                || mov.clamp
+                || mov.omod != 0
+            {
                 return None;
             }
             match mov.src.as_slice() {
@@ -6696,27 +6711,25 @@ impl<'a> Lower<'a> {
                 _ => None,
             }
         };
-        let at = constant(addr?)?;
+        let Operand::Vector { reg: areg, .. } = *addr? else { return None };
+        let at = constant_reg(areg)?;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
-            if w != 1 {
-                return None;
+            let Operand::Vector { reg: dreg, .. } = *data.get(e)? else { return None };
+            for k in 0..w {
+                let bytes = k
+                    .checked_mul(4)
+                    .and_then(|d| off.checked_add(d))
+                    .and_then(|d| at.checked_add(d))?;
+                if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+                    return None;
+                }
+                let r = dreg.checked_add(u8::try_from(k).ok()?)?;
+                out.push((bytes, constant_reg(r)?));
             }
-            let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
-                return None;
-            }
-            out.push((bytes, constant(data.get(e)?)?));
         }
-        let flat = if self.console_lanes {
-            self.s.flags |= flags::WAVE_OPS;
-            self.console_thread()
-        } else {
-            let (e, i32t) = (self.s.entry, self.s.t.i32);
-            self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
-        };
-        let (c, zero) = (self.cur, self.s.m.i32(0));
-        Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))
+        let pre_guard = self.guard(b, j).ok()?;
+        Some((pre_guard, out))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -6860,9 +6873,9 @@ impl<'a> Lower<'a> {
         // texel's float bits in CS_ScanMip0 at 0x424), and the load would follow it out of
         // the group's memory. A console wave run as two host waves has its skips left out so
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
-        // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
+        // guarded LDS reads by those inactive lanes use dword 0 instead.
         let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
+            Some(g) if name.starts_with("ds_read") => Some(g),
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
@@ -6999,8 +7012,8 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
-                let at = self.begin_guarded(Some(first));
+            if let Some((pre_guard, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
+                let at = self.begin_guarded(pre_guard);
                 for (bytes, x) in constants {
                     let (index, x) = (self.s.m.i32(bytes / 4), self.s.m.i32(x));
                     let lds = self.s.lds();
@@ -10006,7 +10019,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, b, guard);
         self.free_on = false;
         self.src0 = None;
         r
@@ -10151,7 +10164,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, b: usize, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -10457,7 +10470,7 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = inst
                     .read(Reg::S(crate::ir::VCC))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
+                    .and_then(|v| self.x.st.mask_in(b, v))
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
@@ -10811,7 +10824,7 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask.and_then(|m| self.x.st.mask_in(b, m)) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
@@ -10864,7 +10877,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|m| self.x.st.mask_in(b, m))
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {
@@ -15259,13 +15272,13 @@ mod int_image_load_tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
-    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+    pub(super) const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
         0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
     }
 
-    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    pub(super) const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
         [
             0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
             125 << 25,
@@ -15279,11 +15292,11 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+    pub(super) const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
-    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+    pub(super) const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
         (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
@@ -15294,7 +15307,7 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+    pub(super) const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
         0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
     }
 
@@ -15316,7 +15329,7 @@ mod int_image_load_tests {
         ]
     }
 
-    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+    pub(super) const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
             0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
             0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
@@ -15420,9 +15433,9 @@ mod int_image_load_tests {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
-    /// Extract symbol and named-struct strings from a DXIL bitcode stream
-    /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    /// Extract symbol/struct names and `FUNCTION_BLOCK` records from a DXIL bitcode
+    /// stream produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
+    pub(super) fn dxil_scan(dxil: &[u8]) -> (Vec<String>, Vec<(u64, Vec<u64>)>) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -15467,6 +15480,7 @@ mod int_image_load_tests {
         let mut b = Bits { data: bc, pos: 0 };
         let mut stack: Vec<(u64, usize)> = Vec::new();
         let mut names = Vec::new();
+        let mut func_records = Vec::new();
         while b.pos + 2 <= bc.len() * 8 {
             let width = stack.last().map_or(2, |s| s.1);
             let abbrev = b.read(width);
@@ -15500,12 +15514,19 @@ mod int_image_load_tests {
                         // TYPE_BLOCK STRUCT_NAME: [chars...]
                         let s: String = ops.iter().map(|&c| c as u8 as char).collect();
                         names.push(s);
+                    } else if blk == Some(12) {
+                        // FUNCTION_BLOCK instructions and terminators.
+                        func_records.push((code, ops));
                     }
                 }
                 _ => break,
             }
         }
-        names
+        (names, func_records)
+    }
+
+    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+        dxil_scan(dxil).0
     }
 
     #[test]
@@ -15640,5 +15661,220 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+}
+
+#[cfg(test)]
+mod lds_init_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    use super::int_image_load_tests::{
+        S_ENDPGM, buffer_store_dword, dxil_scan, s_cmp_eq_u32, s_load_dwordx4, s_mov_b32, vop1,
+        vop2,
+    };
+
+    const S_BARRIER: u32 = 0xBF8A_0000;
+
+    const fn s_cselect_b32(sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | (0x0A << 23) | ((sdst as u32) << 16) | ((src1 as u32) << 8) | src0 as u32
+    }
+
+    const fn v_cmpx_eq_u32(src0: u16, vsrc1: u8) -> u32 {
+        0x7C00_0000 | (0xD2 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    const fn v_cmpx_ne_u32(src0: u16, vsrc1: u8) -> u32 {
+        0x7C00_0000 | (0xD5 << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+    }
+
+    const fn ds_write_b32(vaddr: u8, vdata: u8, offset: u16) -> [u32; 2] {
+        [
+            0x36 << 26 | 0x0D << 18 | (offset as u32 & 0xFFFF),
+            ((vdata as u32) << 8) | vaddr as u32,
+        ]
+    }
+
+    const fn ds_write_b64(vaddr: u8, vdata: u8, offset: u16) -> [u32; 2] {
+        [
+            0x36 << 26 | 0x4D << 18 | (offset as u32 & 0xFFFF),
+            ((vdata as u32) << 8) | vaddr as u32,
+        ]
+    }
+
+    const fn ds_read_b32(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [
+            0x36 << 26 | 0x36 << 18 | (offset as u32 & 0xFFFF),
+            ((vdst as u32) << 24) | vaddr as u32,
+        ]
+    }
+
+    fn emit_lds_cs(body: &[u32]) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (7 << 1) | (1 << 11) | (1 << 15),
+                threads: [4, 4, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn first_thread_init_supports_b64_hoisted_constants_and_pre_guard() {
+        let mut body = vec![
+            s_cmp_eq_u32(0, 128),
+            s_cselect_b32(126, 193, 128),
+            vop1(0x001, 4, 255),
+            0x1111_1111,
+            vop1(0x001, 5, 255),
+            0x2222_2222,
+            vop1(0x001, 6, 128 + 8),
+            vop2(0x01C, 3, 1, 256 + 0),
+            v_cmpx_eq_u32(128, 3),
+        ];
+        body.extend_from_slice(&ds_write_b64(6, 4, 16));
+        body.push(s_mov_b32(126, 193));
+        body.push(S_BARRIER);
+        body.push(vop1(0x001, 7, 128 + 24));
+        body.extend_from_slice(&ds_read_b32(2, 7, 0));
+        body.extend_from_slice(&ds_read_b32(8, 7, 4));
+        body.push(vop2(0x25, 2, 8, 256 + 2));
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+
+        let (names, func) = dxil_scan(&emit_lds_cs(&body));
+        assert!(
+            !names.iter().any(|n| n == "dx.op.threadIdInGroup.i32"),
+            "{names:?}"
+        );
+        let cond_brs = func
+            .iter()
+            .filter(|(c, ops)| *c == 11 && ops.len() == 3)
+            .count();
+        let stores = func.iter().filter(|(c, _)| *c == 44).count();
+        assert_eq!(cond_brs, 1, "expected pre_guard CondBr: {func:?}");
+        assert!(
+            stores >= 2,
+            "expected 2 dword LDS stores for ds_write_b64: {stores}"
+        );
+    }
+
+    #[test]
+    fn first_thread_init_rejects_narrower_guarded_constant_before_cmpx() {
+        let mut body = vec![
+            vop1(0x001, 4, 128),
+            v_cmpx_ne_u32(128, 0),
+            vop1(0x001, 4, 255),
+            0x1111_1111,
+            s_mov_b32(126, 193),
+            vop1(0x001, 5, 128),
+            vop2(0x01C, 3, 1, 256 + 0),
+            v_cmpx_eq_u32(128, 3),
+        ];
+        body.extend_from_slice(&ds_write_b32(5, 4, 0));
+        body.push(s_mov_b32(126, 193));
+        body.push(S_BARRIER);
+        body.extend_from_slice(&ds_read_b32(2, 5, 0));
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+
+        let names = dxil_scan(&emit_lds_cs(&body)).0;
+        assert!(
+            names.iter().any(|n| n == "dx.op.threadIdInGroup.i32"),
+            "narrower-guarded constant must fall back to lane-guarded ds_write: {names:?}"
+        );
+    }
+
+    #[test]
+    fn guarded_ds_read_lowers_with_idle_lds_reads_disabled() {
+        let mut body = vec![
+            vop1(0x001, 2, 128),
+            vop2(0x01A, 3, 0, 128 + 2),
+            v_cmpx_ne_u32(128, 1),
+        ];
+        body.extend_from_slice(&ds_read_b32(2, 3, 0));
+        body.push(s_mov_b32(126, 193));
+        body.extend_from_slice(&buffer_store_dword(2, 8, 0));
+
+        let dxil = super::with_idle_lds_reads(false, || emit_lds_cs(&body));
+        let (names, func) = dxil_scan(&dxil);
+        assert!(
+            names.iter().any(|n| n == "dx.op.threadIdInGroup.i32"),
+            "{names:?}"
+        );
+        let has_clamped_gep = |records: &[(u64, Vec<u64>)]| {
+            records
+                .windows(2)
+                .any(|w| w[0].0 == 29 && w[1].0 == 43 && w[1].1.get(4) == Some(&1))
+        };
+        assert!(
+            has_clamped_gep(&func),
+            "expected idle LDS read clamp select before GEP: {func:?}"
+        );
+
+        let mut unguarded = vec![vop1(0x001, 2, 128), vop2(0x01A, 3, 0, 128 + 2)];
+        unguarded.extend_from_slice(&ds_read_b32(2, 3, 0));
+        unguarded.extend_from_slice(&buffer_store_dword(2, 8, 0));
+        let (_, unguarded_func) = dxil_scan(&super::with_idle_lds_reads(false, || {
+            emit_lds_cs(&unguarded)
+        }));
+        assert!(
+            !has_clamped_gep(&unguarded_func),
+            "unguarded ds_read should not insert a clamp select: {unguarded_func:?}"
+        );
     }
 }
