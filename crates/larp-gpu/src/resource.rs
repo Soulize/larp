@@ -1934,6 +1934,13 @@ impl HostTexture {
         }
     }
 
+    /// Read a uniform layout without allocating a subresource-range vector.
+    pub(crate) fn uniform_layout(&self) -> Option<u32> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let first = layouts.each.first().copied().unwrap_or(layouts.all);
+        layouts.each.iter().all(|&layout| layout == first).then_some(first)
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {

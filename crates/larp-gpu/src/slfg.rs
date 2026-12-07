@@ -735,15 +735,19 @@ static PRESENTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct Hudless {
     composer: Option<crate::planes::Composer>,
     output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
+    last_used_ms: u64,
 }
 
 impl Hudless {
     /// Called only after this slot's presentation-queue work completes.
-    pub(crate) fn trim_completed(&mut self, size: [u32; 2], format: DXGI_FORMAT, keep_output: bool) {
-        if !keep_output || self.output.as_ref().is_some_and(|(s, f, _)| (*s, *f) != (size, format)) {
+    pub(crate) fn trim_completed(&mut self, now: u64, size: [u32; 2], format: DXGI_FORMAT, keep_output: bool) {
+        if !keep_output
+            || self.output.as_ref().is_some_and(|(s, f, _)| (*s, *f) != (size, format))
+            || now.saturating_sub(self.last_used_ms) >= crate::planes::CACHE_IDLE_MS
+        {
             *self = Self::default();
         } else if let Some(composer) = self.composer.as_mut() {
-            composer.trim_completed(size, 0);
+            composer.trim_completed();
         }
     }
 
@@ -761,6 +765,7 @@ impl Hudless {
         output_color_space: DXGI_COLOR_SPACE_TYPE,
         base: crate::planes::Plane<'_>,
     ) -> Option<ID3D12Resource> {
+        self.last_used_ms = crate::host::now_ms();
         if self.composer.is_none() {
             self.composer = Some(crate::planes::Composer::new(&host.device)
                 .inspect_err(|error| once!(warn, %error, "Streamline: could not create the HUD-free composer"))
