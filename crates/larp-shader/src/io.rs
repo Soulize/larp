@@ -648,3 +648,169 @@ impl Halves<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
+
+    /// VOP3 (class `0x35`) with the 4-bit `op_sel` that selects halves.
+    fn vop3(opcode: u16, vdst: u8, srcs: [u32; 3], op_sel: u8) -> [u32; 2] {
+        [
+            0x35 << 26 | (opcode as u32) << 16 | (op_sel as u32) << 11 | vdst as u32,
+            srcs[0] | srcs[1] << 9 | srcs[2] << 18,
+        ]
+    }
+
+    /// An interpolant operand: index, channel, and whether it is the high f16
+    /// half of the channel.
+    fn attr(index: u8, chan: u8, high: bool) -> u32 {
+        index as u32 | (chan as u32) << 6 | (high as u32) << 8
+    }
+
+    /// A VGPR operand code: `0..255` are SGPRs, `256+n` is `v<n>`.
+    const fn vgpr(n: u8) -> u32 {
+        256 + n as u32
+    }
+
+    /// VOP1 `op vdst, src0` (src0: 256..511 = VGPR).
+    const fn vop1(op: u16, vdst: u8, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 & 0x1FF)
+    }
+
+    const V_INTERP_P1LL_F16: u16 = 0x342;
+    const V_INTERP_P2_F16: u16 = 0x35a;
+    const V_MOV_B32: u16 = 0x001;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A pixel shader whose signature has one fp16 packed interpolant at
+    /// attribute 0, and whose body is `words`.
+    fn raise_ps(words: &[u32]) -> Io {
+        raise_ps_with(words, 0)
+    }
+
+    /// The same, with `input_addr` naming which system VGPRs the hardware
+    /// loads: bit 0 gives `v0`/`v1` the perspective barycentrics.
+    fn raise_ps_with(words: &[u32], input_addr: u32) -> Io {
+        let mut code: Vec<u32> = words.to_vec();
+        code.push(S_ENDPGM);
+        let bytes: Vec<u8> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0x3,
+                    attr: 0,
+                    flat: false,
+                    fp16: true,
+                    pack2: true,
+                    row2: 1,
+                }],
+                input_addr,
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: bytes,
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        raise(&p, &native).expect("io::raise")
+    }
+
+    fn classification(io: &Io, site: Site) -> Option<&Interp> {
+        io.interps
+            .iter()
+            .find(|(s, _)| *s == site)
+            .map(|(_, i)| i)
+    }
+
+    /// A first half read as data, with no second half, keeps its own partial
+    /// value: `P0 + i * P10`, which the layer evaluates as a weighted
+    /// interpolation rather than folding it into a pair.
+    #[test]
+    fn a_standalone_first_half_is_weighted() {
+        let first = vop3(V_INTERP_P1LL_F16, 1, [attr(0, 0, false), vgpr(0), 0], 0);
+        let use_it = vop1(V_MOV_B32, 2, 256 + 1);
+        let io = raise_ps(&[first[0], first[1], use_it]);
+        assert!(
+            matches!(classification(&io, (0, 0)), Some(Interp::Weighted { .. })),
+            "a lone first half that is read must be weighted, got {:?}",
+            classification(&io, (0, 0))
+        );
+        assert_eq!(io.interps.len(), 1, "and it is the only interpolation");
+    }
+
+    /// The ordinary case is unchanged: a first half feeding its second half is
+    /// folded into one interpolation at the second half's site.
+    #[test]
+    fn an_ordinary_pair_stays_folded() {
+        // `input_addr = 0b1`: v0 and v1 are the perspective barycentrics, with
+        // v1 the second of them, which is the `j` the pair needs.
+        let first = vop3(V_INTERP_P1LL_F16, 2, [attr(0, 0, false), vgpr(0), 0], 0);
+        let second = vop3(V_INTERP_P2_F16, 2, [attr(0, 0, false), vgpr(1), vgpr(2)], 0);
+        let use_it = vop1(V_MOV_B32, 4, 256 + 2);
+        let io = raise_ps_with(&[first[0], first[1], second[0], second[1], use_it], 0b1);
+        assert!(
+            matches!(classification(&io, (0, 1)), Some(Interp::Interpolated { .. })),
+            "the pair is one interpolation at the second half, got {:?}",
+            classification(&io, (0, 1))
+        );
+        assert_eq!(
+            classification(&io, (0, 0)),
+            None,
+            "and the first half is folded into it, not weighted"
+        );
+    }
+
+    /// A first half nobody reads is left alone: an interpolation nobody asked
+    /// for would only add work.
+    #[test]
+    fn an_unread_first_half_is_not_raised() {
+        let first = vop3(V_INTERP_P1LL_F16, 1, [attr(0, 0, false), vgpr(0), 0], 0);
+        let io = raise_ps(&[first[0], first[1]]);
+        assert_eq!(io.interps.len(), 0, "an unread first half interpolates nothing");
+    }
+
+    /// The same first half reaching a use through a phi node keeps its partial
+    /// value: the use is not a direct read, and dropping it would leave the
+    /// value undefined on the path the phi came from.
+    #[test]
+    fn a_first_half_read_through_a_phi_is_weighted() {
+        const S_BRANCH: u32 = 0xBF82_0000;
+        const S_CBRANCH_VCCZ: u32 = 0xBF85_0000;
+
+        let first = vop3(V_INTERP_P1LL_F16, 2, [attr(0, 0, false), vgpr(0), 0], 0);
+        let join_from_interp = S_BRANCH | 1; // over the other path's define
+        let other_path = vop1(V_MOV_B32, 2, vgpr(0));
+        let use_it = vop1(V_MOV_B32, 4, vgpr(2));
+        // 0: if vcc is zero, skip the interpolation  (1..2) to the other path
+        // 1..2: v2 = interp
+        // 3: branch over that path to the use
+        // 4: v2 = v0
+        // 5: read v2 -> a phi of the two definitions
+        let words = [
+            S_CBRANCH_VCCZ | 3,
+            first[0],
+            first[1],
+            join_from_interp,
+            other_path,
+            use_it,
+        ];
+        let io = raise_ps(&words);
+        // The branch splits the blocks, so the site is where the interpolation
+        // landed rather than a fixed index: the claim is that it is raised at
+        // all, as a weighted first half.
+        assert!(
+            io.interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "a first half read through a phi is weighted, got {:?}",
+            io.interps
+        );
+    }
+}
