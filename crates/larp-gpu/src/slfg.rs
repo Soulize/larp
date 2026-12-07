@@ -47,7 +47,7 @@ pub(crate) mod abi;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -720,8 +720,6 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
-    /// The input copies tagged last: kept until a later present.
-    kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
@@ -734,16 +732,131 @@ static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Owns every resource tagged for one present until DLSS-G finishes reading
+/// it. The recording's own submission fence separately protects its writes.
+struct RetainedInputs {
+    fence: ID3D12Fence,
+    value: u64,
+    _resources: Box<dyn std::any::Any + Send>,
+}
+
+fn fence_reached(completed: u64, value: u64) -> bool {
+    completed != u64::MAX && completed >= value
+}
+
+#[derive(Default)]
+struct InputLifetime {
+    pending: Option<Box<dyn std::any::Any + Send>>,
+    retained: Vec<RetainedInputs>,
+}
+
+static INPUT_LIFETIME: Mutex<InputLifetime> = Mutex::new(InputLifetime {
+    pending: None,
+    retained: Vec::new(),
+});
+
+/// A short, non-waiting reclamation pass before reserving a new input pair.
+pub(crate) fn reap_inputs() {
+    if !live() {
+        return;
+    }
+    INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).retained.retain(|input| {
+        // SAFETY: the SDK/host fence is retained with its COM reference.
+        !fence_reached(unsafe { input.fence.GetCompletedValue() }, input.value)
+    });
+}
+
+/// A tag owns the resource AND the lease preventing it from being
+/// overwritten by another recording. Title-owned resources are snapshotted.
+pub(crate) struct TaggedTexture {
+    texture: ID3D12Resource,
+    state: u32,
+    _lease: Box<dyn std::any::Any + Send>,
+}
+
+impl TaggedTexture {
+    pub(crate) fn capture(capture: crate::hudless::Capture) -> Self {
+        Self {
+            texture: capture.texture.clone(),
+            state: D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+            _lease: Box::new(capture),
+        }
+    }
+
+    fn owned(texture: Arc<ID3D12Resource>) -> Self {
+        Self {
+            texture: (*texture).clone(),
+            state: INPUT_STATE,
+            _lease: Box::new(texture),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn input_fence_rejects_device_removed_and_incomplete_values() {
+    assert!(!fence_reached(6, 7));
+    assert!(fence_reached(7, 7));
+    assert!(fence_reached(8, 7));
+    assert!(!fence_reached(u64::MAX, 7));
+}
+
 /// The HUD-free picture in swap-chain coordinates. Each presenter list
 /// slot owns one and reuses it after its previous GPU submission finishes.
 #[derive(Default)]
 pub(crate) struct Hudless {
     composer: Option<crate::planes::Composer>,
-    output: Option<([u32; 2], DXGI_FORMAT, ID3D12Resource)>,
+    output: Option<([u32; 2], DXGI_FORMAT, Arc<ID3D12Resource>)>,
+    scene_snapshot: Option<Arc<ID3D12Resource>>,
+    ui_snapshot: Option<Arc<ID3D12Resource>>,
     last_used_ms: u64,
 }
 
 impl Hudless {
+    /// Preserve an exact, independently leased copy of a title-owned input.
+    /// The original may be written by another queue as soon as the present
+    /// list's fence passes; DLSS-G sees only this immutable snapshot.
+    pub(crate) fn snapshot(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        source: &crate::resource::HostTexture,
+        ui: bool,
+    ) -> Option<TaggedTexture> {
+        self.last_used_ms = crate::host::now_ms();
+        let slot = if ui { &mut self.ui_snapshot } else { &mut self.scene_snapshot };
+        // SAFETY: the source belongs to this presentation.
+        let mut desc = unsafe { source.texture.GetDesc() };
+        let reusable = slot.as_ref().is_some_and(|texture| {
+            if Arc::strong_count(texture) != 1 {
+                return false;
+            }
+            // SAFETY: the cached snapshot is owned by this slot.
+            let old = unsafe { texture.GetDesc() };
+            old.Dimension == desc.Dimension && old.Width == desc.Width
+                && old.Height == desc.Height && old.Format == desc.Format
+                && old.DepthOrArraySize == desc.DepthOrArraySize
+                && old.MipLevels == desc.MipLevels
+                && old.SampleDesc.Count == desc.SampleDesc.Count
+                && old.SampleDesc.Quality == desc.SampleDesc.Quality
+        });
+        if !reusable {
+            desc.Alignment = 0;
+            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+            *slot = Some(Arc::new(crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)?));
+        }
+        let texture = slot.as_ref()?;
+        let (read, unread) = crate::barriers::bracket(source, crate::barriers::ACCESS_COPY_SOURCE);
+        crate::barriers::record_textures(list, &read);
+        // SAFETY: the destination is exclusively leased by this recording.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyResource(texture.as_ref(), &source.texture);
+            list.ResourceBarrier(&[crate::host::transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+        }
+        crate::barriers::record_textures(list, &unread);
+        Some(TaggedTexture::owned(texture.clone()))
+    }
+
     /// Called only after this slot's presentation-queue work completes.
     pub(crate) fn trim_completed(&mut self, now: u64, size: [u32; 2], format: DXGI_FORMAT, keep_output: bool) {
         if !keep_output
@@ -769,14 +882,16 @@ impl Hudless {
         format: DXGI_FORMAT,
         output_color_space: DXGI_COLOR_SPACE_TYPE,
         base: crate::planes::Plane<'_>,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<TaggedTexture> {
         self.last_used_ms = crate::host::now_ms();
         if self.composer.is_none() {
             self.composer = Some(crate::planes::Composer::new(&host.device)
                 .inspect_err(|error| once!(warn, %error, "Streamline: could not create the HUD-free composer"))
                 .ok()?);
         }
-        let state = if self.output.as_ref().is_none_or(|(old_size, old_format, _)| (*old_size, *old_format) != (size, format)) {
+        let state = if self.output.as_ref().is_none_or(|(old_size, old_format, texture)| {
+            (*old_size, *old_format) != (size, format) || Arc::strong_count(texture) != 1
+        }) {
             let mut texture = None;
             // SAFETY: a new render target owned by this completed list slot.
             unsafe {
@@ -804,7 +919,7 @@ impl Hudless {
             let texture = texture?;
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
-            self.output = Some((size, format, texture));
+            self.output = Some((size, format, Arc::new(texture)));
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
         } else {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -824,7 +939,7 @@ impl Hudless {
                 texture, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
         }
-        recorded.then(|| texture.clone())
+        recorded.then(|| TaggedTexture::owned(texture.clone()))
     }
 }
 
@@ -836,8 +951,8 @@ impl Hudless {
 pub(crate) fn before_present(
     frame: u64,
     size: [u32; 2],
-    hudless: Option<(ID3D12Resource, u32)>,
-    ui_color: Option<(ID3D12Resource, u32)>,
+    hudless: Option<TaggedTexture>,
+    ui_color: Option<TaggedTexture>,
 ) {
     if !live() {
         return;
@@ -888,12 +1003,12 @@ pub(crate) fn before_present(
                 f.vectors_size,
             ),
         ];
-        if let Some((ref h, h_state)) = hudless {
-            resources.push((abi::Resource::texture(h.as_raw(), h_state), abi::BUFFER_HUDLESS_COLOR, size));
+        if let Some(h) = &hudless {
+            resources.push((abi::Resource::texture(h.texture.as_raw(), h.state), abi::BUFFER_HUDLESS_COLOR, size));
         }
-        if let Some((ref u, u_state)) = ui_color {
+        if let Some(u) = &ui_color {
             resources.push((
-                abi::Resource::texture(u.as_raw(), u_state),
+                abi::Resource::texture(u.texture.as_raw(), u.state),
                 abi::BUFFER_UI_COLOR_AND_ALPHA,
                 size,
             ));
@@ -960,12 +1075,11 @@ pub(crate) fn before_present(
         crate::dlssfg::clear_streamline_history();
     }
     if let Some(f) = inputs {
-        // The presenter retains HUDless resources and capture-ring leases
-        // until the graphics fence signalled behind Streamline's Present.
-        state.kept.push(Box::new((f.keep, ui_color)));
-        while state.kept.len() > 4 {
-            state.kept.remove(0);
-        }
+        // A failed tag can have been partially consumed. Keep its resources
+        // until after Present even when DLSS-G was switched off.
+        let mut lifetime = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(lifetime.pending.is_none());
+        lifetime.pending = Some(Box::new((f.keep, hudless, ui_color)));
     }
 }
 
@@ -1092,25 +1206,48 @@ pub(crate) fn generated_each() -> u32 {
     generated_each_from(live(), &FG_PER)
 }
 
-/// After the present: what DLSS-G says it showed.
-pub(crate) fn after_present() {
-    if !live() {
-        apply_after_present_state(&FG_PER, None);
-        return;
-    }
-    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.dlssg_get_state) else {
-        apply_after_present_state(&FG_PER, None);
-        return;
-    };
-    let on = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
-    if !on {
-        apply_after_present_state(&FG_PER, None);
-        return;
-    }
+/// Query on the presenting thread, as required by the DLSS-G SDK. Its
+/// completion fence protects tagged inputs on every host queue. If this
+/// runtime does not supply a usable fence, signal the presenting queue
+/// after Present instead (D3D12's presenting queue is ordered after DLSS-G).
+pub(crate) fn after_present(host: &crate::host::Host, present_ok: bool) {
+    let pending = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).pending.take();
+    let on = live() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     let mut state = abi::DlssgState::default();
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    // SAFETY: a structure to fill, no options.
-    let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+    let code = if on {
+        FUNCTIONS.get().and_then(|f| f.dlssg_get_state).map_or(-1, |get| {
+            // SAFETY: a structure to fill, no options, on the present thread.
+            unsafe { get(&viewport, &mut state, std::ptr::null()) }
+        })
+    } else {
+        -1
+    };
+    if let Some(resources) = pending {
+        let value = state.last_present_inputs_processing_completion_fence_value;
+        let sdk = if present_ok && code == 0 && state.status == 0
+            && state.num_frames_actually_presented > 1 && value != 0
+        {
+            // SAFETY: the SDK returns a borrowed ID3D12Fence pointer on
+            // D3D12. Take our own COM reference before leaving this call.
+            unsafe { ID3D12Fence::from_raw_borrowed(&state.inputs_processing_completion_fence) }
+                .cloned()
+                .map(|fence| (fence, value))
+        } else {
+            None
+        };
+        let (fence, value) = sdk.map_or_else(|| {
+            once!(info, "Streamline: using presenting-queue fence when the SDK input fence is unavailable");
+            host.streamline_completion_fence()
+        }, |point| {
+            once!(info, "Streamline: using DLSS-G input-processing completion fence");
+            point
+        });
+        INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).retained.push(RetainedInputs {
+            fence, value, _resources: resources,
+        });
+    }
+    reap_inputs();
     if code != 0 {
         apply_after_present_state(&FG_PER, None);
         return;
@@ -1129,10 +1266,14 @@ pub(crate) fn after_present() {
 
 /// Before the swap chain's buffers are made again: frame generation off
 /// (asked on again at the next present).
-pub(crate) fn resizing() {
+pub(crate) fn resizing(host: &crate::host::Host) {
     if live() {
         crate::dlssfg::clear_streamline_inputs();
         deactivate();
+        // The copy flight ends before Present now. Drain the presenting
+        // queue before resize/destruction independently of its copy fence.
+        host.drain_streamline_present();
+        INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).retained.clear();
     }
 }
 
