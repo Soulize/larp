@@ -181,9 +181,40 @@ static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
 /// `nvngx_dlssg.dll` loads on Ada/Blackwell are never frozen at 2x.)
 static OFFERED: [OnceLock<Result<u32, String>>; 4] = [const { OnceLock::new() }; 4];
 
-/// Runtime NGX multi-frame cap; lowered to `1` (`2x`) if NGX refuses `> 1`
-/// during evaluation so we step down cleanly instead of giving up.
+/// `NVSDK_NGX_Result_FAIL_FeatureNotSupported` / `InvalidParameter`.
+const NGX_FAIL_FEATURE_NOT_SUPPORTED: u32 = 0xBAD0_0001;
+const NGX_FAIL_INVALID_PARAMETER: u32 = 0xBAD0_0005;
+
+/// Runtime NGX multi-frame cap; lowered to `1` (`2x`) only when NGX returns
+/// `FeatureNotSupported` (`0xBAD0_0001`) at `> 1` during evaluation so we step
+/// down cleanly instead of giving up. Reset on resize or when the user changes
+/// generator/count settings.
 static DLSS_MAX_CAP: AtomicU32 = AtomicU32::new(MOST_GENERATED);
+
+fn reset_dlss_max_cap() {
+    DLSS_MAX_CAP.store(MOST_GENERATED, Relaxed);
+}
+
+fn should_step_down(each: u32, result: u32) -> bool {
+    each > 1 && result == NGX_FAIL_FEATURE_NOT_SUPPORTED
+}
+
+/// Applies an NGX evaluation result to [`DLSS_MAX_CAP`]. Only
+/// `FeatureNotSupported` (`0xBAD0_0001`) at multi-frame (`each > 1`) lowers the
+/// cap to `1` (`2x`); `InvalidParameter` (`0xBAD0_0005`) and all other errors
+/// leave `DLSS_MAX_CAP` unchanged.
+fn apply_dlss_step_down(each: u32, result: u32) -> bool {
+    if should_step_down(each, result) {
+        DLSS_MAX_CAP.store(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn dlss_cap_limit(mfg_effective_max: u32) -> u32 {
+    mfg_effective_max.min(DLSS_MAX_CAP.load(Relaxed)).clamp(1, MOST_GENERATED)
+}
 
 /// The versions of FSR frame generation AMD's runtime offers on the card,
 /// newest first; and the one it runs for the last context made.
@@ -213,9 +244,7 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
     }
     let raw = OFFERED[generator.index()].get().cloned().unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))?;
     Ok(match generator {
-        Generator::Dlss => crate::mfg::effective_max_generated(raw)
-            .min(DLSS_MAX_CAP.load(Relaxed))
-            .clamp(1, MOST_GENERATED),
+        Generator::Dlss => dlss_cap_limit(crate::mfg::effective_max_generated(raw)),
         _ => raw,
     })
 }
@@ -262,6 +291,7 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
+    reset_dlss_max_cap();
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
     wanted().1
 }
@@ -270,6 +300,7 @@ pub fn ask(count: u32) -> u32 {
 /// default, DLSS where it can generate, else FSR), from any thread at any
 /// time; taken at the title's next present.
 pub fn ask_generator(which: Option<u32>) {
+    reset_dlss_max_cap();
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=4)) => n,
@@ -2253,6 +2284,7 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let mut step_down_result: Option<u32> = None;
+    let mut invalid_param_index: Option<u32> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -2329,9 +2361,12 @@ pub(crate) fn present(
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
                             if !succeeded(result) {
-                                if each > 1 && matches!(result, 0xBAD0_0001 | 0xBAD0_0005) {
+                                if should_step_down(each, result) {
                                     step_down_result = Some(result);
                                 } else {
+                                    if result == NGX_FAIL_INVALID_PARAMETER {
+                                        invalid_param_index = Some(index);
+                                    }
                                     failure = Some(evaluation_failure(result));
                                 }
                                 break;
@@ -2479,8 +2514,7 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
-    if let Some(result) = step_down_result {
-        DLSS_MAX_CAP.store(1, Relaxed);
+    if let Some(result) = step_down_result && apply_dlss_step_down(each, result) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(
@@ -2501,6 +2535,20 @@ pub(crate) fn present(
         }
         p.show(host, Shown::Kept);
         return true;
+    }
+    if let Some(index) = invalid_param_index {
+        static SAID_INVALID_PARAM: AtomicBool = AtomicBool::new(false);
+        if !SAID_INVALID_PARAM.swap(true, Relaxed) {
+            tracing::warn!(
+                each,
+                index,
+                cap = DLSS_MAX_CAP.load(Relaxed),
+                result = %result_text(NGX_FAIL_INVALID_PARAMETER),
+                "DLSS frame generation: NGX evaluate returned InvalidParameter at {}x (frame {index}/{each}); \
+                 leaving DLSS_MAX_CAP unchanged (check NGX parameter wiring)",
+                each + 1
+            );
+        }
     }
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
@@ -2564,6 +2612,7 @@ pub(crate) fn present(
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
+    reset_dlss_max_cap();
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
