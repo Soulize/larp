@@ -119,7 +119,7 @@ jobs:
               s=s[:pos]+"\n\n"+t[:t.rfind("\n}")]+s[pos:]
               Path(p).write_text(s)
               commit("fix(pipeline): port #1413 dropped-blob accounting and saturated warmup policy")
-          group("#1413",blobs)
+          # Already integrated: group("#1413",blobs)
           
           def fg():
               p="crates/larp-gpu/src/dlssfg.rs";s=Path(p).read_text();u=show("feef623ebb13e5faa392edf170d27e3d14a04e63",p)
@@ -222,11 +222,21 @@ jobs:
               s=replace(s,"        let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;\n        win.remove_active(token);","        let number = STARTED.fetch_add(1, Ordering::SeqCst) + 1;\n        let stamp = number + u64::from(RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0);\n        win.remove_active(token);")
               s=replace(s,"        stamp_ready_retirements(number, ready_retired, ready_release);","        stamp_ready_retirements(stamp, ready_retired, ready_release);")
               s=replace(s,"        let stamp = STARTED.load(Ordering::SeqCst);\n        let (ready_retired, ready_release) = win.drain_ready();","        let stamp = STARTED.load(Ordering::SeqCst) + u64::from(RUN_OWN_ACTIVE.load(Ordering::SeqCst) > 0);\n        let (ready_retired, ready_release) = win.drain_ready();")
-              Path(p).write_text(s)
+              s=replace(s,section(s,"pub(crate) fn retired_waiting()","/// What the layer did"),section(u,"pub(crate) fn retired_waiting()","/// What the layer did"))
+              Path(p).write_text(s.rstrip()+"\n")
               commit("fix(present): integrate #1448 synchronized submit retirement and #1421 sweep ordering")
           group("#1421/#1448",host)
           
           print("UNRESOLVED:",failed,flush=True)
+          if failed: sys.exit(1)
+          Path("VERSION").write_text("1.2.1-1\n")
+          p=".github/scripts/package-windows-nvidia-dualsense-hdr.ps1"
+          s=Path(p).read_text()
+          s=replace(s,"$runtimeVersion = 'v1.2.0'","$runtimeVersion = 'v1.2.1'")
+          s=replace(s,"https://github.com/gamingwithhomie/larp/releases/download/","https://github.com/larpcity/larp/releases/download/")
+          s=replace(s,"07B2714965BA22CD8380D6C37F1D84743DE2919976A6185D3BE79D4A0A95BFD2","FEEC202E0657F18E2F76F6723FB62E2AE581B36625B145F5BDDB6CD85B21E35D")
+          Path(p).write_text(s)
+          commit("release: bump oh-my-larp to v1.2.1-1 and update FULL runtime base")
           
           PY
           git push origin HEAD:refs/heads/integration/v1.2.0-4-candidate
