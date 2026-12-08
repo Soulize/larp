@@ -245,7 +245,7 @@ fn display_info_for_monitor(
     let Some(d) = factory.and_then(|factory| output_desc(factory, monitor)) else {
         tracing::warn!(
             monitor = monitor.0 as usize,
-            "HDR: could not query the window's DXGI output; falling back to SDR"
+            "HDR: could not query the window's DXGI output"
         );
         return None;
     };
@@ -263,7 +263,7 @@ fn display_info_for_monitor(
     if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
         tracing::warn!(
             color_space = d.ColorSpace.0,
-            "HDR: Windows display is not in HDR mode; falling back to SDR"
+            "HDR: Windows display is not in HDR mode"
         );
         return None;
     }
@@ -355,15 +355,18 @@ impl Presentation {
         let mut refreshed = false;
         if force || changes != 0 || stale {
             let monitor = output_monitor(Some(hwnd));
-            if force || monitor != self.monitor || changes & DISPLAY_CHANGED != 0 || stale {
+            let monitor_changed = monitor != self.monitor;
+            if force || monitor_changed || changes & DISPLAY_CHANGED != 0 || stale {
                 self.monitor = monitor;
                 // A fresh factory sees the current monitor topology and
                 // Advanced Color state even when the old one is invalid.
                 // SAFETY: plain DXGI factory creation.
                 self.factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
                 self.next_check_ms = now_ms.saturating_add(1000);
-                display_info_for_monitor(self.factory.as_ref(), monitor, false);
-                refreshed = true;
+                let _ = display_info_for_monitor(self.factory.as_ref(), monitor, false);
+                // A failed factory creation is retried on the next coarse
+                // check, without resetting FG every second on the same monitor.
+                refreshed = monitor_changed || self.factory.is_some();
             }
         }
         (force || refreshed || encoding_changed).then_some(encoding)
