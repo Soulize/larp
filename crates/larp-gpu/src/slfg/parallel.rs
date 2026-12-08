@@ -45,21 +45,75 @@ struct InputLifetime {
     retained: Vec<RetainedInputs>,
 }
 
+impl InputLifetime {
+    fn reap(&mut self) {
+        self.retained.retain(|input|
+            !fence_reached(unsafe { input.fence.GetCompletedValue() }, input.value));
+    }
+
+    fn drain(&mut self) {
+        for input in &self.retained {
+            crate::host::parallel_streamline::wait_cpu(&input.fence, input.value);
+        }
+        self.retained.clear();
+    }
+}
+
 static INPUT_LIFETIME: Mutex<InputLifetime> = Mutex::new(InputLifetime {
     pending: None, retained: Vec::new(),
 });
 
 pub(crate) fn reap_inputs() {
-    INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).retained.retain(|input|
-        !fence_reached(unsafe { input.fence.GetCompletedValue() }, input.value));
+    INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).reap();
 }
 
 pub(crate) fn drain_inputs() {
-    let mut lifetime = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner());
-    for input in &lifetime.retained {
-        crate::host::parallel_streamline::wait_cpu(&input.fence, input.value);
+    INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).drain();
+}
+
+/// Invoked by the native D3D12 debug-layer test with its actual device.
+/// The leases must survive until their own fence completes, including
+/// when a different (present-queue fallback) fence completes first.
+#[cfg(test)]
+pub(crate) fn test_input_lifetime(device: &ID3D12Device) {
+    let fence = || unsafe {
+        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+    }.expect("input lifetime fence");
+    let sdk = fence();
+    let present = fence();
+    let sdk_lease = Arc::new(());
+    let present_lease = Arc::new(());
+    let mut lifetime = InputLifetime::default();
+    lifetime.retained.push(RetainedInputs {
+        fence: sdk.clone(), value: 2, _resources: Box::new(sdk_lease.clone()),
+    });
+    lifetime.retained.push(RetainedInputs {
+        fence: present.clone(), value: 1, _resources: Box::new(present_lease.clone()),
+    });
+    lifetime.reap();
+    assert_eq!(lifetime.retained.len(), 2);
+    unsafe {
+        present.Signal(1).expect("present fence complete");
+        sdk.Signal(1).expect("earlier SDK fence value");
     }
-    lifetime.retained.clear();
+    lifetime.reap();
+    assert_eq!(lifetime.retained.len(), 1);
+    assert_eq!(Arc::strong_count(&present_lease), 1);
+    assert_eq!(Arc::strong_count(&sdk_lease), 2);
+
+    // The resize drain must wait for the SDK's own point before dropping
+    // the last retained input set, even after presentation has completed.
+    let signal = sdk.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        unsafe { signal.Signal(2) }.expect("SDK fence complete");
+    });
+    lifetime.drain();
+    let completed = unsafe { sdk.GetCompletedValue() };
+    worker.join().expect("SDK completion thread");
+    assert_eq!(completed, 2);
+    assert!(lifetime.retained.is_empty());
+    assert_eq!(Arc::strong_count(&sdk_lease), 1);
 }
 
 pub(crate) fn reset_history() {
@@ -517,6 +571,16 @@ pub(crate) fn line(frames: f64) {
         FG_STATUS.load(Relaxed),
         present_us as f64 / presents as f64 / 1e3,
         present_max_us as f64 / 1e3,
+    );
+    let [back, capture, graphics, compute] = crate::host::parallel_streamline::take_wait_counts();
+    tracing::info!(
+        "  Parallel Streamline queued GPU waits: graphics<-present {back} (back-buffer reuse), graphics<-compute {capture} (capture), present<-graphics {graphics}, present<-compute {compute}"
+    );
+    let (sets, peak_sets, bytes, peak_bytes, exhausted) = crate::dlssfg::parallel::pool_stats();
+    let bytes_text = |value: Option<u64>| value.map_or_else(|| "unknown".to_owned(), |n| format!("{n} bytes"));
+    tracing::info!(
+        "  Parallel Streamline depth/vector copy pool: {sets}/6 sets, {} allocated, run peak {peak_sets}/6 sets and {}, {exhausted} pool-full misses",
+        bytes_text(bytes), bytes_text(peak_bytes),
     );
     let Some(get) = reflex_get_state() else {
         tracing::info!("  Parallel Streamline Reflex GPU timings unavailable: slReflexGetState is unavailable");

@@ -3,7 +3,8 @@
 
 use super::{CARD_COPY, INTERFACE_COMPOSITE, HostList, HostPipeline, This, lock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
+use crate::dlssfg::parallel::PendingRecordings;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -24,7 +25,7 @@ pub(crate) struct Frame {
     pub(crate) compute_fence: u64,
 }
 
-static PENDING: Mutex<Vec<(u64, Weak<Capture>)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<PendingRecordings<Capture>> = Mutex::new(PendingRecordings::new());
 static SUBMITTED: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 static POOL: Mutex<Vec<(Arc<ID3D12Resource>, u64)>> = Mutex::new(Vec::new());
 
@@ -70,7 +71,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) { return; }
-    if lock(&PENDING).iter().any(|(id, capture)| *id == list.id() && capture.strong_count() != 0) {
+    if lock(&PENDING).contains_live(list.id()) {
         return;
     }
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
@@ -88,25 +89,18 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     list.keep(copy.as_ref());
     list.hold(Box::new(host_texture));
     let capture = Arc::new(Capture { target: shown, texture: copy });
-    let mut pending = lock(&PENDING);
-    pending.retain(|(id, weak)| *id != list.id() && weak.strong_count() != 0);
-    pending.push((list.id(), Arc::downgrade(&capture)));
-    drop(pending);
+    lock(&PENDING).record(list.id(), &capture);
     list.hold(Box::new(capture));
 }
 
 // This is called after the actual host list, not the title queue's
 // submission request. Abandoned list recordings own only weak entries here.
 pub(crate) fn discard(list: &HostList) {
-    lock(&PENDING).retain(|(id, _)| *id != list.id());
+    lock(&PENDING).discard(list.id());
 }
 
 pub(crate) fn submitted(list: &HostList, compute_fence: u64) {
-    let capture = {
-        let mut pending = lock(&PENDING);
-        let Some(at) = pending.iter().position(|(id, _)| *id == list.id()) else { return };
-        pending.swap_remove(at).1.upgrade()
-    };
+    let capture = lock(&PENDING).take(list.id());
     if let Some(capture) = capture {
         let mut submitted = lock(&SUBMITTED);
         if submitted.len() >= 8 { submitted.remove(0); }

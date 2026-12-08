@@ -7,13 +7,102 @@ use std::sync::Weak;
 const COPY_SETS: usize = 6;
 const CACHE_IDLE_MS: u64 = 30_000;
 
-static COPIES: Mutex<Vec<(Arc<InputCopies>, u64)>> = Mutex::new(Vec::new());
+type CopyKey = [(u64, u32, i32); 2];
+
+struct CopyEntry<T> {
+    copies: Arc<T>,
+    key: CopyKey,
+    last_used: u64,
+    bytes: Option<u64>,
+}
+
+/// A bounded pool of immutable input leases. Allocation sizes are queried
+/// only when a pair is made, never when an existing pair is reused.
+struct CopyPool<T> {
+    entries: Vec<CopyEntry<T>>,
+    peak_sets: usize,
+    peak_bytes: Option<u64>,
+    exhausted: u64,
+}
+
+impl<T> CopyPool<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), peak_sets: 0, peak_bytes: Some(0), exhausted: 0 }
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        self.entries.iter().try_fold(0u64, |sum, entry| sum.checked_add(entry.bytes?))
+    }
+
+    fn reserve(
+        &mut self,
+        key: CopyKey,
+        now: u64,
+        make: impl FnOnce() -> Option<(T, Option<u64>)>,
+    ) -> Option<Arc<T>> {
+        self.entries.retain(|entry| Arc::strong_count(&entry.copies) > 1 || entry.key == key);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.key == key && Arc::strong_count(&entry.copies) == 1
+        }) {
+            entry.last_used = now;
+            return Some(entry.copies.clone());
+        }
+        if self.entries.len() >= COPY_SETS {
+            self.exhausted += 1;
+            return None;
+        }
+        let (copies, bytes) = make()?;
+        let copies = Arc::new(copies);
+        self.entries.push(CopyEntry { copies: copies.clone(), key, last_used: now, bytes });
+        self.peak_sets = self.peak_sets.max(self.entries.len());
+        self.peak_bytes = self.peak_bytes.zip(self.bytes()).map(|(peak, current)| peak.max(current));
+        Some(copies)
+    }
+
+    fn sweep_idle(&mut self, now: u64) {
+        self.entries.retain(|entry| Arc::strong_count(&entry.copies) > 1
+            || now.saturating_sub(entry.last_used) < CACHE_IDLE_MS);
+    }
+}
+
+static COPIES: Mutex<CopyPool<InputCopies>> = Mutex::new(CopyPool::new());
 
 struct Recording(Mutex<Option<Inputs>>);
 
-// Weak entries are owned by the actual HostList recording, not its title
-// handle. Resetting or discarding a recording drops its lease automatically.
-static PENDING: Mutex<Vec<(u64, Weak<Recording>)>> = Mutex::new(Vec::new());
+/// Weak entries are owned by the actual HostList recording, not its title
+/// handle. Resetting or discarding a recording drops its lease automatically.
+/// The HUDless capture uses the same one-shot publication rules.
+pub(crate) struct PendingRecordings<T>(Vec<(u64, Weak<T>)>);
+
+impl<T> PendingRecordings<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(crate) fn record(&mut self, id: u64, recording: &Arc<T>) {
+        self.0.retain(|(old, weak)| *old != id && weak.strong_count() != 0);
+        self.0.push((id, Arc::downgrade(recording)));
+    }
+
+    pub(crate) fn contains_live(&self, id: u64) -> bool {
+        self.0.iter().any(|(old, weak)| *old == id && weak.strong_count() != 0)
+    }
+
+    pub(crate) fn discard(&mut self, id: u64) {
+        self.0.retain(|(old, _)| *old != id);
+    }
+
+    pub(crate) fn take(&mut self, id: u64) -> Option<Arc<T>> {
+        let at = self.0.iter().position(|(old, _)| *old == id)?;
+        self.0.swap_remove(at).1.upgrade()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+static PENDING: Mutex<PendingRecordings<Recording>> = Mutex::new(PendingRecordings::new());
 
 pub(crate) struct Frame {
     inputs: Inputs,
@@ -27,39 +116,44 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (vectors_desc, vectors_key) = describe(vectors);
     let key = [depth_key, vectors_key];
     let now = crate::host::now_ms();
+    held(&COPIES).reserve(key, now, || {
+        let like = |mut desc: D3D12_RESOURCE_DESC| {
+            desc.Alignment = 0;
+            desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            desc
+        };
+        let made = InputCopies {
+            depth: texture(&like(depth_desc), INPUT_REST)?,
+            vectors: texture(&like(vectors_desc), INPUT_REST)?,
+            made_for: key,
+        };
+        let host = crate::host::host()?;
+        // Each texture is committed separately. Query each allocation
+        // separately too, to include its own alignment and padding.
+        let size = |resource: &ID3D12Resource| unsafe {
+            host.device.GetResourceAllocationInfo(0, &[resource.GetDesc()]).SizeInBytes
+        };
+        let bytes = size(&made.depth).checked_add(size(&made.vectors))
+            .filter(|&size| size != u64::MAX);
+        Some((made, bytes))
+    })
+}
+
+/// Current and run-peak allocation bytes (not residency), and misses in
+/// this reporting interval because every slot was occupied by a lease.
+pub(crate) fn pool_stats() -> (usize, usize, Option<u64>, Option<u64>, u64) {
     let mut pool = held(&COPIES);
-    pool.retain(|(copies, _)| Arc::strong_count(copies) > 1 || copies.made_for == key);
-    if let Some((copies, last)) = pool.iter_mut().find(|(copies, _)| {
-        copies.made_for == key && Arc::strong_count(copies) == 1
-    }) {
-        *last = now;
-        return Some(copies.clone());
-    }
-    if pool.len() >= COPY_SETS {
-        return None;
-    }
-    let like = |mut desc: D3D12_RESOURCE_DESC| {
-        desc.Alignment = 0;
-        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-        desc
-    };
-    let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
-        made_for: key,
-    });
-    pool.push((made.clone(), now));
-    Some(made)
+    (pool.entries.len(), pool.peak_sets, pool.bytes(), pool.peak_bytes,
+        std::mem::take(&mut pool.exhausted))
 }
 
 pub(crate) fn release_cache() {
-    held(&COPIES).clear();
+    held(&COPIES).entries.clear();
 }
 
 pub(crate) fn sweep_idle(now: u64) {
     if let Ok(mut pool) = COPIES.try_lock() {
-        pool.retain(|(copies, used)| Arc::strong_count(copies) > 1
-            || now.saturating_sub(*used) < CACHE_IDLE_MS);
+        pool.sweep_idle(now);
     }
 }
 
@@ -108,25 +202,18 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
     let recording = Arc::new(Recording(Mutex::new(Some(inputs))));
-    let mut pending = held(&PENDING);
-    pending.retain(|(id, weak)| *id != list.id() && weak.strong_count() != 0);
-    pending.push((list.id(), Arc::downgrade(&recording)));
-    drop(pending);
+    held(&PENDING).record(list.id(), &recording);
     list.hold(Box::new(recording));
 }
 
 // Publication runs only after the actual host recording's queue signal,
 // while the host submission lock still serializes other producers.
 pub(crate) fn discard(list: &HostList) {
-    held(&PENDING).retain(|(id, _)| *id != list.id());
+    held(&PENDING).discard(list.id());
 }
 
 pub(crate) fn submitted(list: &HostList, compute_fence: u64) {
-    let recording = {
-        let mut pending = held(&PENDING);
-        let Some(at) = pending.iter().position(|(id, _)| *id == list.id()) else { return };
-        pending.swap_remove(at).1.upgrade()
-    };
+    let recording = held(&PENDING).take(list.id());
     let Some(recording) = recording else { return };
     let Some(mut inputs) = held(&recording.0).take() else { return };
     let mut submitted = held(&SUBMITTED);
@@ -457,3 +544,84 @@ impl ForStreamline {
     }
 }
 
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    #[test]
+    fn input_pool_never_reuses_a_leased_copy_and_has_six_slots() {
+        let mut pool = CopyPool::new();
+        let key = [(1280, 720, 1), (1280, 720, 2)];
+        let mut leases: Vec<_> = (0..COPY_SETS).map(|id| {
+            pool.reserve(key, id as u64, || Some((id, Some(128)))).unwrap()
+        }).collect();
+        assert_eq!(pool.bytes(), Some(768));
+        assert_eq!(pool.peak_bytes, Some(768));
+        assert_eq!(pool.peak_sets, 6);
+        assert!(pool.reserve(key, 10, || panic!("must not allocate a seventh pair")).is_none());
+        assert_eq!(pool.exhausted, 1);
+        let released = leases.remove(2);
+        let old = Arc::downgrade(&released);
+        drop(released);
+        let reused = pool.reserve(key, 11, || panic!("must reuse the free matching pair")).unwrap();
+        assert!(Arc::ptr_eq(&reused, &old.upgrade().unwrap()));
+        assert_eq!(*reused, 2);
+        assert_eq!(pool.entries.len(), 6);
+        // Dropping the other leases must not evict the still-used pair.
+        drop(leases);
+        pool.sweep_idle(CACHE_IDLE_MS + 12);
+        assert_eq!(pool.entries.len(), 1);
+        assert_eq!(pool.bytes(), Some(128));
+        drop(reused);
+        pool.sweep_idle(CACHE_IDLE_MS + 13);
+        assert_eq!(pool.bytes(), Some(0));
+        assert_eq!(pool.peak_bytes, Some(768));
+    }
+
+    #[test]
+    fn input_pool_keeps_leased_old_sizes_and_reclaims_free_old_sizes() {
+        let mut pool = CopyPool::new();
+        let small = [(1280, 720, 1), (1280, 720, 2)];
+        let large = [(2560, 1440, 1), (2560, 1440, 2)];
+        let in_flight = pool.reserve(small, 1, || Some((1, Some(128)))).unwrap();
+        let old_free = pool.reserve(small, 2, || Some((2, Some(128)))).unwrap();
+        drop(old_free);
+        let next = pool.reserve(large, 3, || Some((3, Some(512)))).unwrap();
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(pool.bytes(), Some(640));
+        assert_eq!(pool.peak_bytes, Some(640));
+        assert_eq!(*in_flight, 1);
+        drop(in_flight);
+        let another = pool.reserve(large, 4, || Some((4, Some(512)))).unwrap();
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(pool.bytes(), Some(1024));
+        assert_eq!(*next, 3);
+        assert_eq!(*another, 4);
+    }
+
+    #[test]
+    fn discarded_replaced_and_dropped_recordings_cannot_publish_old_inputs() {
+        let mut pending = PendingRecordings::new();
+        let first = Arc::new("first");
+        let second = Arc::new("second");
+        pending.record(1, &first);
+        pending.record(2, &second);
+        assert!(pending.contains_live(1));
+        assert!(pending.take(99).is_none());
+        pending.discard(1);
+        assert!(pending.take(1).is_none());
+        assert_eq!(*pending.take(2).unwrap(), "second");
+        assert!(pending.take(2).is_none());
+        pending.record(3, &first);
+        pending.record(3, &second);
+        assert_eq!(*pending.take(3).unwrap(), "second");
+        pending.record(4, &first);
+        drop(first);
+        assert!(!pending.contains_live(4));
+        assert!(pending.take(4).is_none());
+        pending.record(5, &second);
+        pending.clear();
+        assert!(pending.take(5).is_none());
+    }
+}

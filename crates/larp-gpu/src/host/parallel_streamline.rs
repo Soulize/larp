@@ -18,6 +18,46 @@ struct QueueState {
     copy: Option<CopySubmission>,
 }
 
+impl QueueState {
+    fn new() -> Self {
+        Self { sent: 0, consumed: [0; 8], copy: None }
+    }
+
+    fn begin_copy(&mut self, recording: u64, index: u32, source_compute_fence: u64) {
+        debug_assert!(self.copy.is_none());
+        self.copy = Some(CopySubmission { recording, index, source_compute_fence, graphics_fence: 0 });
+    }
+
+    fn copy_waits(&self, recording: u64) -> Option<(u64, u64)> {
+        let copy = self.copy.as_ref().filter(|copy| copy.recording == recording)?;
+        Some((self.consumed[copy.index as usize], copy.source_compute_fence))
+    }
+
+    fn submitted_copy(&mut self, recording: u64, fence: u64) {
+        if let Some(copy) = self.copy.as_mut().filter(|copy| copy.recording == recording) {
+            copy.graphics_fence = fence;
+        }
+    }
+
+    fn finish_copy(&mut self) -> u64 {
+        self.copy.take().expect("parallel present copy").graphics_fence
+    }
+
+    fn complete(&mut self, index: u32, signal: impl FnOnce(u64)) -> u64 {
+        let value = self.sent + 1;
+        signal(value);
+        self.sent = value;
+        self.consumed[index as usize] = value;
+        value
+    }
+
+    fn drain(&mut self, wait: impl FnOnce(u64)) {
+        wait(self.sent);
+        self.consumed.fill(0);
+        self.copy = None;
+    }
+}
+
 struct PresentQueue {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -26,8 +66,12 @@ struct PresentQueue {
 
 static PRESENT_QUEUE: OnceLock<PresentQueue> = OnceLock::new();
 
+fn parallel_ready(queue_created: bool, sdk_ready: bool) -> bool {
+    queue_created && sdk_ready
+}
+
 pub(crate) fn configured() -> bool {
-    PRESENT_QUEUE.get().is_some() && crate::slfg::ready()
+    parallel_ready(PRESENT_QUEUE.get().is_some(), crate::slfg::ready())
 }
 
 /// The SDK's native queue is used only by the swap chain. Failure to
@@ -47,7 +91,7 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
         Ok((graphics, fence)) => {
             if PRESENT_QUEUE.set(PresentQueue {
                 queue, fence,
-                state: Mutex::new(QueueState { sent: 0, consumed: [0; 8], copy: None }),
+                state: Mutex::new(QueueState::new()),
             }).is_err() {
                 fail(format_args!("Parallel Streamline: presenting queue was initialized twice"));
             }
@@ -73,11 +117,28 @@ fn completed(fence: &ID3D12Fence) -> u64 {
     value
 }
 
-fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) {
+// Count only GPU waits actually queued, not CPU duration or GPU stall time.
+#[derive(Clone, Copy)]
+enum WaitKind {
+    BackBuffer,
+    CaptureCompute,
+    PresentGraphics,
+    PresentCompute,
+}
+
+static QUEUE_WAITS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn take_wait_counts() -> [u64; 4] {
+    QUEUE_WAITS.each_ref().map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, kind: WaitKind) {
     if value != 0 && completed(fence) < value {
         if let Err(error) = unsafe { queue.Wait(fence, value) } {
             fail(format_args!("Parallel Streamline: queue wait failed ({error})"));
         }
+        QUEUE_WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -94,8 +155,7 @@ pub(crate) fn wait_cpu(fence: &ID3D12Fence, value: u64) {
 
 fn begin_copy(list: &HostList, index: u32, source_compute_fence: u64) {
     let mut state = present_queue().state.lock().unwrap_or_else(|e| e.into_inner());
-    debug_assert!(state.copy.is_none());
-    state.copy = Some(CopySubmission { recording: list.id(), index, source_compute_fence, graphics_fence: 0 });
+    state.begin_copy(list.id(), index, source_compute_fence);
 }
 
 // Called under the existing submission lock immediately before the present
@@ -103,49 +163,41 @@ fn begin_copy(list: &HostList, index: u32, source_compute_fence: u64) {
 pub(super) fn before_copy(host: &Host, list: &HostList) {
     let p = present_queue();
     let state = p.state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(copy) = state.copy.as_ref().filter(|copy| copy.recording == list.id()) else { return };
-    let consumed = state.consumed[copy.index as usize];
-    wait_queue(&host.queues[crate::queues::GRAPHICS], &p.fence, consumed);
-    wait_queue(&host.queues[crate::queues::GRAPHICS], &host.fences[crate::queues::COMPUTE], copy.source_compute_fence);
+    let Some((consumed, capture)) = state.copy_waits(list.id()) else { return };
+    wait_queue(&host.queues[crate::queues::GRAPHICS], &p.fence, consumed, WaitKind::BackBuffer);
+    wait_queue(&host.queues[crate::queues::GRAPHICS], &host.fences[crate::queues::COMPUTE], capture, WaitKind::CaptureCompute);
 }
 
 pub(super) fn after_copy(list: &HostList, fence: u64) {
     let mut state = present_queue().state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(copy) = state.copy.as_mut().filter(|copy| copy.recording == list.id()) {
-        copy.graphics_fence = fence;
-    }
+    state.submitted_copy(list.id(), fence);
 }
 
 fn finish_copy() -> u64 {
-    let copy = present_queue().state.lock().unwrap_or_else(|e| e.into_inner()).copy.take()
-        .expect("parallel present copy");
-    copy.graphics_fence
+    present_queue().state.lock().unwrap_or_else(|e| e.into_inner()).finish_copy()
 }
 
 fn handoff(host: &Host, graphics: u64, compute: u64) {
     let p = present_queue();
-    wait_queue(&p.queue, &host.fences[crate::queues::GRAPHICS], graphics);
-    wait_queue(&p.queue, &host.fences[crate::queues::COMPUTE], compute);
+    wait_queue(&p.queue, &host.fences[crate::queues::GRAPHICS], graphics, WaitKind::PresentGraphics);
+    wait_queue(&p.queue, &host.fences[crate::queues::COMPUTE], compute, WaitKind::PresentCompute);
 }
 
 fn complete(index: u32) -> (ID3D12Fence, u64) {
     let p = present_queue();
     let mut state = p.state.lock().unwrap_or_else(|e| e.into_inner());
-    state.sent += 1;
-    let value = state.sent;
-    if let Err(error) = unsafe { p.queue.Signal(&p.fence, value) } {
-        fail(format_args!("Parallel Streamline: presenting queue signal failed ({error})"));
-    }
-    state.consumed[index as usize] = value;
+    let value = state.complete(index, |value| {
+        if let Err(error) = unsafe { p.queue.Signal(&p.fence, value) } {
+            fail(format_args!("Parallel Streamline: presenting queue signal failed ({error})"));
+        }
+    });
     (p.fence.clone(), value)
 }
 
 fn drain(_host: &Host) {
     let p = present_queue();
     let mut state = p.state.lock().unwrap_or_else(|e| e.into_inner());
-    wait_cpu(&p.fence, state.sent);
-    state.consumed.fill(0);
-    state.copy = None;
+    state.drain(|value| wait_cpu(&p.fence, value));
     drop(state);
     // The SDK input reader can have a different fence than the present queue.
     parallel::drain_inputs();
@@ -543,4 +595,126 @@ impl Host {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_failure_disables_parallel_dispatch() {
+        assert!(parallel_ready(true, true));
+        assert!(!parallel_ready(true, false));
+        assert!(!parallel_ready(false, true));
+        assert!(!parallel_ready(false, false));
+    }
+
+    #[test]
+    fn copy_handoff_tracks_the_recording_and_back_buffer() {
+        let mut state = QueueState::new();
+        state.begin_copy(10, 2, 7);
+        assert_eq!(state.copy_waits(10), Some((0, 7)));
+        assert_eq!(state.copy_waits(11), None);
+        state.submitted_copy(11, 999);
+        state.submitted_copy(10, 8);
+        assert_eq!(state.finish_copy(), 8);
+
+        assert_eq!(state.complete(2, |value| assert_eq!(value, 1)), 1);
+        assert_eq!(state.complete(0, |value| assert_eq!(value, 2)), 2);
+        state.begin_copy(12, 2, 9);
+        assert_eq!(state.copy_waits(12), Some((1, 9)));
+        state.submitted_copy(10, 999);
+        // The synchronous submission has already waited on graphics.
+        assert_eq!(state.finish_copy(), 0);
+        state.begin_copy(13, 0, 0);
+        assert_eq!(state.copy_waits(13), Some((2, 0)));
+        state.finish_copy();
+        state.begin_copy(14, 1, 0);
+        assert_eq!(state.copy_waits(14), Some((0, 0)));
+        state.finish_copy();
+    }
+
+    #[test]
+    fn drain_waits_for_latest_present_and_resets_buffer_history() {
+        let mut state = QueueState::new();
+        state.complete(0, |_| {});
+        state.complete(1, |_| {});
+        state.begin_copy(10, 0, 3);
+        state.drain(|value| assert_eq!(value, 2));
+        assert_eq!(state.copy_waits(10), None);
+        state.begin_copy(11, 0, 0);
+        assert_eq!(state.copy_waits(11), Some((0, 0)));
+        state.finish_copy();
+        // Recreating or resizing a swap chain must not rewind the fence.
+        assert_eq!(state.complete(0, |value| assert_eq!(value, 3)), 3);
+    }
+
+    /// Exercise actual DIRECT/COMPUTE queues and the same fence waits used
+    /// by the parallel presenter. Run alone, before other D3D12 devices
+    /// have been created in the process. No Streamline SDK is required.
+    #[test]
+    #[ignore = "requires native D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn parallel_queue_fences_on_d3d12() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+        // SAFETY: device, queues, fences and event are owned by this test.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+            debug.expect("D3D12 debug layer").EnableDebugLayer();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a D3D12 device");
+            let device = device.expect("a D3D12 device");
+            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
+            let queue = |kind| device.CreateCommandQueue::<ID3D12CommandQueue>(
+                &D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }
+            ).expect("command queue");
+            let fence = || device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let compute = queue(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            let graphics = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let present = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+            let gate = fence();
+            let computed = fence();
+            let rendered = fence();
+            let consumed = fence();
+            let event = CreateEventW(None, false, false, None).expect("event");
+            let mut state = QueueState::new();
+            messages.ClearStoredMessages();
+
+            compute.Wait(&gate, 1).expect("hold the compute producer");
+            compute.Signal(&computed, 1).expect("compute completion");
+            state.begin_copy(1, 0, 1);
+            let (back, source) = state.copy_waits(1).unwrap();
+            wait_queue(&graphics, &consumed, back, WaitKind::BackBuffer);
+            wait_queue(&graphics, &computed, source, WaitKind::CaptureCompute);
+            graphics.Signal(&rendered, 1).expect("graphics completion");
+            state.submitted_copy(1, 1);
+            wait_queue(&present, &rendered, state.finish_copy(), WaitKind::PresentGraphics);
+            wait_queue(&present, &computed, 1, WaitKind::PresentCompute);
+            state.complete(0, |value| present.Signal(&consumed, value).expect("present completion"));
+
+            // Reuse the same buffer. Its new graphics submission must wait
+            // behind the previous consumer, which is still held by compute.
+            state.begin_copy(2, 0, 0);
+            let (back, source) = state.copy_waits(2).unwrap();
+            assert_eq!((back, source), (1, 0));
+            wait_queue(&graphics, &consumed, back, WaitKind::BackBuffer);
+            graphics.Signal(&rendered, 2).expect("second graphics completion");
+            state.submitted_copy(2, 2);
+            assert_eq!(state.finish_copy(), 2);
+            rendered.SetEventOnCompletion(2, event).expect("completion event");
+            let blocked = WaitForSingleObject(event, 50);
+            gate.Signal(1).expect("release the compute producer");
+            let finished = WaitForSingleObject(event, 10_000);
+            CloseHandle(event).expect("close event");
+            assert_eq!(blocked, WAIT_TIMEOUT);
+            assert_eq!(finished, WAIT_OBJECT_0);
+            state.drain(|value| wait_cpu(&consumed, value));
+            assert_eq!(state.consumed, [0; 8]);
+            assert_eq!(state.sent, 1);
+            crate::slfg::parallel::test_input_lifetime(&device);
+            assert_eq!(messages.GetNumStoredMessages(), 0, "unexpected D3D12 debug messages");
+            assert!(device.GetDeviceRemovedReason().is_ok());
+        }
+    }
 }
