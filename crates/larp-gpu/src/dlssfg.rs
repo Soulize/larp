@@ -76,6 +76,8 @@
 //! for the same picture, render size and flags; it steps aside meanwhile,
 //! and the other does not take over.
 
+pub(crate) mod parallel;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -891,6 +893,10 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    if crate::host::parallel_streamline::configured() {
+        parallel::dispatched(list, d);
+        return;
+    }
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
