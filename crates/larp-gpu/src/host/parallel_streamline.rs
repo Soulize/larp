@@ -736,10 +736,10 @@ mod tests {
             graphics.Signal(&rendered, 1).expect("graphics completion");
             state.cover_compute(1, source);
             state.submitted_copy(1, 1);
-            let (graphics, compute) = state.finish_copy(1);
-            assert_eq!(compute, 0);
-            wait_queue(&present, &rendered, graphics, WaitKind::PresentGraphics);
-            wait_queue(&present, &computed, compute, WaitKind::PresentCompute);
+            let (graphics_fence, compute_fence) = state.finish_copy(1);
+            assert_eq!(compute_fence, 0);
+            wait_queue(&present, &rendered, graphics_fence, WaitKind::PresentGraphics);
+            wait_queue(&present, &computed, compute_fence, WaitKind::PresentCompute);
             state.complete(0, |value| present.Signal(&consumed, value).expect("present completion"));
 
             // Reuse the same buffer. Its new graphics submission must wait
