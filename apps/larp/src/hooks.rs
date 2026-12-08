@@ -2,7 +2,8 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -2232,10 +2233,85 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
 
 /// `frame_settings_mgr_apply` and `frame_settings_mgr_update` as they were.
 static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "diagnostics")]
 static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+/// Experimental one-shot reapplication, scheduled on the title's existing
+/// settings update job after its first presented HDR scene. The table is
+/// installed only when both settings hooks were placed successfully.
+static HDR_REAPPLY_TABLE: OnceLock<&'static larp_game::hooks::SettingsManager> = OnceLock::new();
+static HDR_REAPPLY_DONE: AtomicBool = AtomicBool::new(false);
+static HDR_REAPPLY: Mutex<Option<HdrReapply>> = Mutex::new(None);
+
+struct HdrReapply {
+    manager: usize,
+    flag: u32,
+    scheduled: bool,
+}
+
+/// At the ordinary update condition, request exactly one additional update
+/// job. Let any real pending changes be committed through the normal route.
+fn schedule_hdr_reapply(manager: usize) -> bool {
+    if HDR_REAPPLY_TABLE.get().is_none()
+        || HDR_REAPPLY_DONE.load(Ordering::Acquire)
+        || !larp_gpu::hdr::hdr_active()
+        || !larp_gpu::slfg::parallel_hdr_scene_presented()
+    {
+        return false;
+    }
+    let mut replay = HDR_REAPPLY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(request) = replay.as_mut().filter(|r| r.manager == manager) else {
+        return false;
+    };
+    request.scheduled = true;
+    true
+}
+
+/// Runs on the title's settings update job, after its ordinary update.
+/// Replay its current block and the last observed apply flag for this
+/// manager. No saved title pointer is dereferenced outside this callback.
+/// This uses the verified settings-manager ABI, not a guessed HDR field.
+fn reapply_hdr_settings(manager: usize) {
+    let Some(table) = HDR_REAPPLY_TABLE.get() else { return };
+    if HDR_REAPPLY_DONE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut replay = HDR_REAPPLY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(request) = replay.as_mut().filter(|r| r.manager == manager && r.scheduled) else {
+        return;
+    };
+    request.scheduled = false;
+    // SAFETY: this is the live manager on its own update job; the
+    // hash-checked hook table supplies these offsets.
+    let busy = unsafe {
+        ((manager + table.pending_flag_at) as *const u8).read() != 0
+            || ((manager + table.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy || !larp_gpu::hdr::hdr_active() {
+        return;
+    }
+    let flag = request.flag;
+    let mut block = [0u128; larp_game::settings::BLOCK_SIZE.div_ceil(16)];
+    // SAFETY: the current settings block is read on its own update job,
+    // with no outstanding pending/restart-pending change.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (manager + table.current_at) as *const u8,
+            block.as_mut_ptr().cast::<u8>(),
+            larp_game::settings::BLOCK_SIZE,
+        );
+    }
+    HDR_REAPPLY_DONE.store(true, Ordering::Release);
+    drop(replay);
+    // SAFETY: replay the already verified original function with the live
+    // manager, a separate aligned copy, and its last observed flag.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    tracing::info!(flag, "Parallel Streamline: replaying the title's current HDR settings");
+    let result = original(manager, block.as_ptr() as usize, flag);
+    tracing::info!(result, "Parallel Streamline: title settings reapply returned");
+}
 
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
@@ -2248,19 +2324,27 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let result = original(manager, settings, flag);
+    if HDR_REAPPLY_TABLE.get().is_some() && !HDR_REAPPLY_DONE.load(Ordering::Acquire) {
+        let mut replay = HDR_REAPPLY.lock().unwrap_or_else(|e| e.into_inner());
+        let scheduled = replay.as_ref().is_some_and(|r| r.manager == manager && r.scheduled);
+        *replay = Some(HdrReapply { manager, flag, scheduled });
+    }
+    result
 }
 
-/// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
-/// build: counted (`larp_hle::settings`). The function takes its one
-/// argument in rcx and returns in al.
-#[cfg(feature = "diagnostics")]
+/// In place of `frame_settings_mgr_update(manager)`: counted in
+/// diagnostics builds, and used for the experimental HDR replay when asked.
+/// The function takes its one argument in rcx and returns in al.
 extern "system" fn settings_updated(manager: usize) -> u64 {
+    #[cfg(feature = "diagnostics")]
     // SAFETY: the title's settings manager.
     unsafe { larp_hle::settings::updating(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_UPDATE.load(Ordering::Acquire)) };
-    original(manager)
+    let result = original(manager);
+    reapply_hdr_settings(manager);
+    result
 }
 
 /// In place of `frame_settings_mgr_needs_update(manager)`, the condition
@@ -2274,7 +2358,11 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     unsafe { larp_hle::settings::asking(manager) };
     // SAFETY: the function as it was, with its argument.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
-    original(manager)
+    let result = original(manager);
+    if result as u8 == 0 && schedule_hdr_reapply(manager) {
+        return result | 1;
+    }
+    result
 }
 
 /// `pass_rain_collision_render_prepare_q` as it was.
@@ -2381,15 +2469,21 @@ pub fn settings(blake3_hex: &str, base: usize) {
             false
         }
     };
-    #[cfg(feature = "diagnostics")]
-    {
+    let hdr_reapply = live && larp_core::switch::on("LARP_PARALLEL_HDR_REAPPLY");
+    if cfg!(feature = "diagnostics") || hdr_reapply {
         let f = &m.update;
         // SAFETY: as above.
         match unsafe {
             larp_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
         } {
-            Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
-            Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
+            Ok(()) => {
+                tracing::debug!("hook: frame_settings_mgr_update at title+{:#x}", f.rva);
+                if hdr_reapply {
+                    let _ = HDR_REAPPLY_TABLE.set(m);
+                    tracing::info!("Parallel Streamline: one-shot HDR settings reapply armed");
+                }
+            }
+            Err(e) => tracing::warn!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}", f.rva),
         }
     }
     larp_hle::settings::hooked(m, live);

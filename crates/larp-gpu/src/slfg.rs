@@ -74,6 +74,14 @@ macro_rules! once {
 
 pub(crate) mod parallel;
 
+/// A successfully presented HDR scene with tagged render inputs. Used by
+/// the experimental title settings reapplication after rendering starts.
+static PARALLEL_HDR_SCENE_PRESENTED: AtomicBool = AtomicBool::new(false);
+
+pub fn parallel_hdr_scene_presented() -> bool {
+    PARALLEL_HDR_SCENE_PRESENTED.load(Acquire)
+}
+
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
 /// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
