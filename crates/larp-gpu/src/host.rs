@@ -17186,7 +17186,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format, p.hwnd);
                     tracing::info!(
                         width,
                         height,
@@ -17455,7 +17455,7 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format);
+            crate::hdr::apply_swap_chain(&swap_chain, format, hwnd);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -17547,6 +17547,17 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The actual presenter window, or the same visible title window the
+/// presenter will use before its swap chain has been created.
+pub(crate) fn hdr_window() -> Option<HWND> {
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if window_alive(hwnd) {
+        Some(hwnd)
+    } else {
+        title_window()
+    }
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
