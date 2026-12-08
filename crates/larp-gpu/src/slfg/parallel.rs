@@ -233,13 +233,9 @@ pub(crate) fn record_mrt(
 ) -> Option<(TaggedTexture, TaggedTexture)> {
     let targets = reserve(host, size, format, true)?;
     let alpha = targets.alpha.as_ref()?;
-    // As in planes.rs, the title's HDR scene plane is already PQ/BT.2020.
-    // Keep that contract explicit for the MRT path; capture-only sources
-    // still use their own format's color-space inference.
-    let space = output_space();
     let ok = targets.composer.lock().unwrap_or_else(|e| e.into_inner()).record(
-        host, &copy.list, back, size, format, space,
-        Plane { texture: scene, format, color_space: Some(space.0 as u32) },
+        host, &copy.list, back, size, format, output_space(),
+        Plane { texture: scene, format, color_space: None },
         &[Plane { texture: overlay, format: overlay_format, color_space: None }],
         Some(FrameGenerationTargets { hudless: &targets.hudless, ui_alpha: alpha }),
     );
