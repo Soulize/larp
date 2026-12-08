@@ -23,6 +23,13 @@ pub(crate) fn wanted() -> bool {
     live() && crate::dlssfg::asked_count() != 0
 }
 
+/// The periodic report's INFO filter also controls its data collection.
+/// All report messages use this module's target, including when the user
+/// enables it independently of the global log level.
+pub(crate) fn diagnostics_enabled() -> bool {
+    tracing::enabled!(tracing::Level::INFO)
+}
+
 static PRESENT_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_MAX_US: AtomicU64 = AtomicU64::new(0);
 static SDK_INPUT_FENCES: AtomicU64 = AtomicU64::new(0);
@@ -331,7 +338,10 @@ pub(crate) fn before_present(
         return;
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    PRESENTS.fetch_add(1, Relaxed);
+    let report = diagnostics_enabled();
+    if report {
+        PRESENTS.fetch_add(1, Relaxed);
+    }
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
@@ -446,7 +456,9 @@ pub(crate) fn before_present(
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
-    if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    if report {
+        if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
@@ -471,9 +483,12 @@ pub(crate) fn after_present(
     completion: (ID3D12Fence, u64),
     call: std::time::Duration,
 ) {
-    let us = call.as_micros() as u64;
-    PRESENT_US.fetch_add(us, Relaxed);
-    PRESENT_MAX_US.fetch_max(us, Relaxed);
+    let report = diagnostics_enabled();
+    if report {
+        let us = call.as_micros() as u64;
+        PRESENT_US.fetch_add(us, Relaxed);
+        PRESENT_MAX_US.fetch_max(us, Relaxed);
+    }
     let pending = INPUT_LIFETIME.lock().unwrap_or_else(|e| e.into_inner()).pending.take();
     let on = live() && STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.on);
     let mut state = abi::DlssgState::default();
@@ -499,11 +514,15 @@ pub(crate) fn after_present(
             None
         };
         let (fence, value) = sdk.map_or_else(|| {
-            FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);
+            if report {
+                FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);
+            }
             once!(info, "Streamline: using presenting-queue fence when the SDK input fence is unavailable");
             completion
         }, |point| {
-            SDK_INPUT_FENCES.fetch_add(1, Relaxed);
+            if report {
+                SDK_INPUT_FENCES.fetch_add(1, Relaxed);
+            }
             once!(info, "Streamline: using DLSS-G input-processing completion fence");
             point
         });
@@ -520,7 +539,9 @@ pub(crate) fn after_present(
         return;
     }
     apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
-    SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    if report {
+        SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+    }
     let before = FG_STATUS.swap(state.status, Relaxed);
     if state.status != before {
         tracing::warn!(
@@ -552,6 +573,9 @@ fn reflex_gpu_times(reports: &[abi::ReflexReport], after: u64) -> Option<(u64, u
 /// release builds. Reflex's latest completed samples have their own count;
 /// they need not cover every frame since the previous report.
 pub(crate) fn line(frames: f64) {
+    if !diagnostics_enabled() {
+        return;
+    }
     let presents = PRESENTS.swap(0, Relaxed);
     if presents == 0 {
         return;

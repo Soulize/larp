@@ -16,8 +16,8 @@ struct CopyEntry<T> {
     bytes: Option<u64>,
 }
 
-/// A bounded pool of immutable input leases. Allocation sizes are queried
-/// only when a pair is made, never when an existing pair is reused.
+/// A bounded pool of immutable input leases. Diagnostics reuse the
+/// allocation sizes already obtained by the host memory account.
 struct CopyPool<T> {
     entries: Vec<CopyEntry<T>>,
     peak_sets: usize,
@@ -38,6 +38,7 @@ impl<T> CopyPool<T> {
         &mut self,
         key: CopyKey,
         now: u64,
+        report: bool,
         make: impl FnOnce() -> Option<(T, Option<u64>)>,
     ) -> Option<Arc<T>> {
         self.entries.retain(|entry| Arc::strong_count(&entry.copies) > 1 || entry.key == key);
@@ -48,14 +49,18 @@ impl<T> CopyPool<T> {
             return Some(entry.copies.clone());
         }
         if self.entries.len() >= COPY_SETS {
-            self.exhausted += 1;
+            if report {
+                self.exhausted += 1;
+            }
             return None;
         }
         let (copies, bytes) = make()?;
         let copies = Arc::new(copies);
         self.entries.push(CopyEntry { copies: copies.clone(), key, last_used: now, bytes });
-        self.peak_sets = self.peak_sets.max(self.entries.len());
-        self.peak_bytes = self.peak_bytes.zip(self.bytes()).map(|(peak, current)| peak.max(current));
+        if report {
+            self.peak_sets = self.peak_sets.max(self.entries.len());
+            self.peak_bytes = self.peak_bytes.zip(self.bytes()).map(|(peak, current)| peak.max(current));
+        }
         Some(copies)
     }
 
@@ -116,26 +121,23 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (vectors_desc, vectors_key) = describe(vectors);
     let key = [depth_key, vectors_key];
     let now = crate::host::now_ms();
-    held(&COPIES).reserve(key, now, || {
+    let report = crate::slfg::parallel::diagnostics_enabled();
+    held(&COPIES).reserve(key, now, report, || {
         let like = |mut desc: D3D12_RESOURCE_DESC| {
             desc.Alignment = 0;
             desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
             desc
         };
-        let made = InputCopies {
-            depth: texture(&like(depth_desc), INPUT_REST)?,
-            vectors: texture(&like(vectors_desc), INPUT_REST)?,
-            made_for: key,
+        let (depth, depth_bytes) = texture_with_size(&like(depth_desc), INPUT_REST)?;
+        let (vectors, vector_bytes) = texture_with_size(&like(vectors_desc), INPUT_REST)?;
+        let bytes = if report {
+            depth_bytes.zip(vector_bytes)
+                .and_then(|(depth, vectors)| depth.checked_add(vectors))
+                .filter(|&size| size != u64::MAX)
+        } else {
+            None
         };
-        let host = crate::host::host()?;
-        // Each texture is committed separately. Query each allocation
-        // separately too, to include its own alignment and padding.
-        let size = |resource: &ID3D12Resource| unsafe {
-            host.device.GetResourceAllocationInfo(0, &[resource.GetDesc()]).SizeInBytes
-        };
-        let bytes = size(&made.depth).checked_add(size(&made.vectors))
-            .filter(|&size| size != u64::MAX);
-        Some((made, bytes))
+        Some((InputCopies { depth, vectors, made_for: key }, bytes))
     })
 }
 
@@ -554,17 +556,17 @@ mod pool_tests {
         let mut pool = CopyPool::new();
         let key = [(1280, 720, 1), (1280, 720, 2)];
         let mut leases: Vec<_> = (0..COPY_SETS).map(|id| {
-            pool.reserve(key, id as u64, || Some((id, Some(128)))).unwrap()
+            pool.reserve(key, id as u64, true, || Some((id, Some(128)))).unwrap()
         }).collect();
         assert_eq!(pool.bytes(), Some(768));
         assert_eq!(pool.peak_bytes, Some(768));
         assert_eq!(pool.peak_sets, 6);
-        assert!(pool.reserve(key, 10, || panic!("must not allocate a seventh pair")).is_none());
+        assert!(pool.reserve(key, 10, true, || panic!("must not allocate a seventh pair")).is_none());
         assert_eq!(pool.exhausted, 1);
         let released = leases.remove(2);
         let old = Arc::downgrade(&released);
         drop(released);
-        let reused = pool.reserve(key, 11, || panic!("must reuse the free matching pair")).unwrap();
+        let reused = pool.reserve(key, 11, true, || panic!("must reuse the free matching pair")).unwrap();
         assert!(Arc::ptr_eq(&reused, &old.upgrade().unwrap()));
         assert_eq!(*reused, 2);
         assert_eq!(pool.entries.len(), 6);
@@ -584,20 +586,37 @@ mod pool_tests {
         let mut pool = CopyPool::new();
         let small = [(1280, 720, 1), (1280, 720, 2)];
         let large = [(2560, 1440, 1), (2560, 1440, 2)];
-        let in_flight = pool.reserve(small, 1, || Some((1, Some(128)))).unwrap();
-        let old_free = pool.reserve(small, 2, || Some((2, Some(128)))).unwrap();
+        let in_flight = pool.reserve(small, 1, true, || Some((1, Some(128)))).unwrap();
+        let old_free = pool.reserve(small, 2, true, || Some((2, Some(128)))).unwrap();
         drop(old_free);
-        let next = pool.reserve(large, 3, || Some((3, Some(512)))).unwrap();
+        let next = pool.reserve(large, 3, true, || Some((3, Some(512)))).unwrap();
         assert_eq!(pool.entries.len(), 2);
         assert_eq!(pool.bytes(), Some(640));
         assert_eq!(pool.peak_bytes, Some(640));
         assert_eq!(*in_flight, 1);
         drop(in_flight);
-        let another = pool.reserve(large, 4, || Some((4, Some(512)))).unwrap();
+        let another = pool.reserve(large, 4, true, || Some((4, Some(512)))).unwrap();
         assert_eq!(pool.entries.len(), 2);
         assert_eq!(pool.bytes(), Some(1024));
         assert_eq!(*next, 3);
         assert_eq!(*another, 4);
+    }
+
+    #[test]
+    fn disabled_diagnostics_preserve_copy_pool_capacity_and_reuse() {
+        let mut pool = CopyPool::new();
+        let key = [(1280, 720, 1), (1280, 720, 2)];
+        let mut leases: Vec<_> = (0..COPY_SETS).map(|id| {
+            pool.reserve(key, id as u64, false, || Some((id, None))).unwrap()
+        }).collect();
+        assert!(pool.reserve(key, 10, false, || panic!("must not allocate a seventh pair")).is_none());
+        drop(leases.remove(0));
+        let reused = pool.reserve(key, 11, false, || panic!("must reuse the free pair")).unwrap();
+        assert_eq!(*reused, 0);
+        assert_eq!(pool.entries.len(), COPY_SETS);
+        assert_eq!(pool.peak_sets, 0);
+        assert_eq!(pool.peak_bytes, Some(0));
+        assert_eq!(pool.exhausted, 0);
     }
 
     #[test]

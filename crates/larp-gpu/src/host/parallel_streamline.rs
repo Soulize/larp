@@ -138,7 +138,9 @@ fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, kind:
         if let Err(error) = unsafe { queue.Wait(fence, value) } {
             fail(format_args!("Parallel Streamline: queue wait failed ({error})"));
         }
-        QUEUE_WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
+        if parallel::diagnostics_enabled() {
+            QUEUE_WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
