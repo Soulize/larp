@@ -5,7 +5,7 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{
@@ -19,9 +19,42 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_EXITSIZEMOVE, WM_MOVE, WM_SETTINGCHANGE,
+    WM_SIZE, WM_WINDOWPOSCHANGED,
+};
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const WINDOW_MOVED: u8 = 1;
+const DISPLAY_CHANGED: u8 = 2;
+static CHANGES: AtomicU8 = AtomicU8::new(0);
+
+fn message_change(message: u32) -> u8 {
+    match message {
+        WM_WINDOWPOSCHANGED | WM_MOVE | WM_SIZE | WM_DPICHANGED | WM_EXITSIZEMOVE => WINDOW_MOVED,
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => DISPLAY_CHANGED,
+        _ => 0,
+    }
+}
+
+/// Both the title and the fallback window forward these messages. Do not
+/// query DXGI or touch the swap chain on the window's message thread.
+pub(crate) fn window_message(message: u32) {
+    let change = message_change(message);
+    if change != 0 && hdr_enabled() {
+        CHANGES.fetch_or(change, Ordering::Release);
+    }
+}
+
+fn take_changes() -> u8 {
+    if CHANGES.load(Ordering::Acquire) == 0 {
+        0
+    } else {
+        CHANGES.swap(0, Ordering::AcqRel)
+    }
+}
 
 /// Whether HDR10 output was opted in via `LARP_HDR=1`.
 pub fn hdr_enabled() -> bool {
@@ -88,6 +121,25 @@ mod tests {
     }
 
     #[test]
+    fn hdr_window_notifications_distinguish_movement_and_display_changes() {
+        for message in [WM_WINDOWPOSCHANGED, WM_MOVE, WM_SIZE, WM_DPICHANGED, WM_EXITSIZEMOVE] {
+            assert_eq!(message_change(message), WINDOW_MOVED);
+        }
+        for message in [WM_DISPLAYCHANGE, WM_SETTINGCHANGE] {
+            assert_eq!(message_change(message), DISPLAY_CHANGED);
+        }
+        assert_eq!(message_change(0), 0);
+    }
+
+    #[test]
+    fn hdr_swap_chain_encoding_follows_the_title_plane() {
+        assert!(wants_hdr(true, DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!wants_hdr(true, DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(!wants_hdr(false, DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!wants_hdr(true, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM, true));
+    }
+
+    #[test]
     fn hdr_luminance_preserves_explicit_peak_override() {
         let desc = DXGI_OUTPUT_DESC1 {
             MinLuminance: 0.02,
@@ -138,13 +190,12 @@ fn matches_monitor(desc: &DXGI_OUTPUT_DESC1, monitor: HMONITOR) -> bool {
 /// The GPU running D3D12 need not own the display (hybrid graphics).
 /// Enumerate all adapters and select the attached DXGI output with the
 /// window's monitor handle. Never substitute another monitor's luminance.
-fn output_desc(monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC1> {
+fn output_desc(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<DXGI_OUTPUT_DESC1> {
     if monitor.0.is_null() {
         return None;
     }
     // SAFETY: plain DXGI enumeration and descriptor queries.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         for adapter_index in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(adapter_index) else {
                 break;
@@ -181,7 +232,17 @@ pub fn display_info() -> Option<[f32; 3]> {
 
 fn display_info_for_window(hwnd: Option<HWND>) -> Option<[f32; 3]> {
     let monitor = output_monitor(hwnd);
-    let Some(d) = output_desc(monitor) else {
+    // SAFETY: creation of a fresh DXGI factory for this negotiation.
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+    display_info_for_monitor(factory.as_ref(), monitor, hwnd.is_none())
+}
+
+fn display_info_for_monitor(
+    factory: Option<&IDXGIFactory1>,
+    monitor: HMONITOR,
+    provisional: bool,
+) -> Option<[f32; 3]> {
+    let Some(d) = factory.and_then(|factory| output_desc(factory, monitor)) else {
         tracing::warn!(
             monitor = monitor.0 as usize,
             "HDR: could not query the window's DXGI output; falling back to SDR"
@@ -192,7 +253,7 @@ fn display_info_for_window(hwnd: Option<HWND>) -> Option<[f32; 3]> {
     tracing::info!(
         display = %String::from_utf16_lossy(&d.DeviceName[..name_end]),
         monitor = d.Monitor.0 as usize,
-        provisional = hwnd.is_none(),
+        provisional,
         color_space = d.ColorSpace.0,
         min_nits = d.MinLuminance,
         max_nits = d.MaxLuminance,
@@ -210,6 +271,7 @@ fn display_info_for_window(hwnd: Option<HWND>) -> Option<[f32; 3]> {
         .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
         .ok()
         .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
         .map(|n| n.clamp(200.0, 10_000.0));
     Some(luminance(&d, override_max))
 }
@@ -237,26 +299,98 @@ fn luminance(d: &DXGI_OUTPUT_DESC1, override_max: Option<f32>) -> [f32; 3] {
     [min, max, max_full]
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
-/// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT, hwnd: HWND) {
-    // Use the actual swap-chain window, including its first creation before
-    // the host has published that window to the title's display query.
-    let want_hdr = format == DXGI_FORMAT_R10G10B10A2_UNORM
-        && hdr_enabled()
-        && display_info_for_window(Some(hwnd)).is_some();
+/// Presentation-side state owned by the existing presenter lock. Window
+/// moves coalesce into one notification; moving within the same monitor
+/// only checks its handle. DXGI has no reliable Win32 notification for all
+/// Advanced Color changes, so check factory freshness at most once a second
+/// using the host's existing coarse clock.
+pub(crate) struct Presentation {
+    enabled: bool,
+    monitor: HMONITOR,
+    factory: Option<IDXGIFactory1>,
+    next_check_ms: u64,
+    hdr_encoding: bool,
+}
+
+impl Presentation {
+    pub(crate) fn new() -> Self {
+        Self {
+            enabled: hdr_enabled(),
+            monitor: HMONITOR::default(),
+            factory: None,
+            next_check_ms: 0,
+            hdr_encoding: false,
+        }
+    }
+
+    /// Returns the required swap-chain encoding when it must be applied.
+    /// Display capability guides the title's HDR negotiation, while the
+    /// actual plane determines how the submitted pixels must be interpreted.
+    /// In particular, preserve PQ when an HDR-producing title is moved to an
+    /// SDR monitor until it changes the encoding of its own output.
+    pub(crate) fn update(
+        &mut self,
+        hwnd: HWND,
+        format: DXGI_FORMAT,
+        scene_hdr: bool,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<bool> {
+        if !self.enabled {
+            return force.then_some(false);
+        }
+        let encoding = wants_hdr(self.enabled, format, scene_hdr);
+        let encoding_changed = encoding != self.hdr_encoding;
+        self.hdr_encoding = encoding;
+        let changes = take_changes();
+        let due = now_ms >= self.next_check_ms;
+        let stale = if due {
+            self.next_check_ms = now_ms.saturating_add(1000);
+            // SAFETY: plain factory freshness query.
+            self.factory.as_ref().is_none_or(|factory| !unsafe { factory.IsCurrent() }.as_bool())
+        } else {
+            false
+        };
+
+        let mut refreshed = false;
+        if force || changes != 0 || stale {
+            let monitor = output_monitor(Some(hwnd));
+            if force || monitor != self.monitor || changes & DISPLAY_CHANGED != 0 || stale {
+                self.monitor = monitor;
+                // A fresh factory sees the current monitor topology and
+                // Advanced Color state even when the old one is invalid.
+                // SAFETY: plain DXGI factory creation.
+                self.factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok();
+                self.next_check_ms = now_ms.saturating_add(1000);
+                display_info_for_monitor(self.factory.as_ref(), monitor, false);
+                refreshed = true;
+            }
+        }
+        (force || refreshed || encoding_changed).then_some(encoding)
+    }
+}
+
+fn wants_hdr(enabled: bool, format: DXGI_FORMAT, scene_hdr: bool) -> bool {
+    enabled && scene_hdr && format == DXGI_FORMAT_R10G10B10A2_UNORM
+}
+
+/// Configures the swap chain to interpret the title's actual output encoding.
+pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, want_hdr: bool) {
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
+    // SAFETY: the presenter serializes color-space changes with its presents.
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed");
         }
+    } else if !ok {
+        tracing::warn!("swap chain: SetColorSpace1(SDR) failed");
     }
 }

@@ -14548,6 +14548,7 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
+    hdr: crate::hdr::Presentation,
     meter: Meter,
 }
 
@@ -17088,6 +17089,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        scene_hdr: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -17160,7 +17162,7 @@ impl Host {
             *presenter = None;
         }
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, scene_hdr) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -17169,7 +17171,8 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let resized = (p.width, p.height, p.format) != (width, height, format);
+        if resized {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -17186,7 +17189,6 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format, p.hwnd);
                     tracing::info!(
                         width,
                         height,
@@ -17201,6 +17203,19 @@ impl Host {
                     return None;
                 }
             }
+        }
+        if let Some(want_hdr) = p.hdr.update(
+            p.hwnd, format, scene_hdr, COARSE_MS.load(Ordering::Relaxed), resized,
+        ) {
+            if !resized {
+                // The native FG pacer can have queued presents on another
+                // thread. Settle them before touching the swap chain, and
+                // discard FG history before switching the pixel encoding.
+                settle_now(WHY_SYNC);
+                crate::dlssfg::before_resize();
+                crate::slfg::resizing();
+            }
+            crate::hdr::apply_swap_chain(&p.swap_chain, want_hdr);
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -17354,6 +17369,7 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        scene_hdr: bool,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -17455,7 +17471,15 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format, hwnd);
+            // Publish the window before querying it so a move or display
+            // change during creation remains pending for the next present.
+            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            let mut hdr = crate::hdr::Presentation::new();
+            if let Some(want_hdr) = hdr.update(
+                hwnd, format, scene_hdr, COARSE_MS.load(Ordering::Relaxed), true,
+            ) {
+                crate::hdr::apply_swap_chain(&swap_chain, want_hdr);
+            }
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -17468,7 +17492,6 @@ impl Host {
             if let Err(e) = associated {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -17510,6 +17533,7 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
+                hdr,
                 meter: Meter::new(),
             })
         }
@@ -18474,6 +18498,12 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // This shared window-message path runs for the title's own window and
+    // the fallback presenter. Only the window currently shown can mark its
+    // HDR output for refresh; DXGI work remains on the presenting thread.
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        crate::hdr::window_message(message);
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
