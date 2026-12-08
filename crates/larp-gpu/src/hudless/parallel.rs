@@ -28,7 +28,7 @@ pub(crate) struct Frame {
     pub(crate) compute_fence: u64,
 }
 
-static PENDING: Mutex<PendingRecordings<Capture>> = Mutex::new(PendingRecordings::new());
+static PENDING: PendingRecordings<Capture> = PendingRecordings::new();
 static SUBMITTED: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
 static POOL: Mutex<Vec<(Arc<ID3D12Resource>, u64)>> = Mutex::new(Vec::new());
 
@@ -74,7 +74,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == shown) { return; }
-    if lock(&PENDING).contains_live(list.id()) {
+    if PENDING.contains_live(list.id()) {
         return;
     }
     if SEPARATE_PLANES.iter().any(|plane| plane.load(Relaxed) == shown) {
@@ -102,18 +102,18 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 
 fn record_capture(list: &HostList, target: usize, texture: Option<Arc<ID3D12Resource>>) {
     let capture = Arc::new(Capture { target, texture });
-    lock(&PENDING).record(list.id(), &capture);
+    PENDING.record(list.id(), &capture);
     list.hold(Box::new(capture));
 }
 
 // This is called after the actual host list, not the title queue's
 // submission request. Abandoned list recordings own only weak entries here.
 pub(crate) fn discard(list: &HostList) {
-    lock(&PENDING).discard(list.id());
+    PENDING.discard(list.id());
 }
 
 pub(crate) fn submitted(list: &HostList, compute_fence: u64) {
-    let capture = lock(&PENDING).take(list.id());
+    let capture = PENDING.take(list.id());
     if let Some(capture) = capture {
         let mut submitted = lock(&SUBMITTED);
         if submitted.len() >= 8 { submitted.remove(0); }
@@ -144,7 +144,7 @@ pub(crate) fn observe_planes(shown: &ID3D12Resource, separate: bool) {
 }
 
 pub(crate) fn clear() {
-    lock(&PENDING).clear();
+    PENDING.clear();
     lock(&SUBMITTED).clear();
     for plane in &SEPARATE_PLANES {
         plane.store(0, Relaxed);

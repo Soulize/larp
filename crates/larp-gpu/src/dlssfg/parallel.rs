@@ -77,37 +77,80 @@ struct Recording(Mutex<Option<Inputs>>);
 /// Weak entries are owned by the actual HostList recording, not its title
 /// handle. Resetting or discarding a recording drops its lease automatically.
 /// The HUDless capture uses the same one-shot publication rules.
-pub(crate) struct PendingRecordings<T>(Vec<(u64, Weak<T>)>);
+pub(crate) struct PendingRecordings<T> {
+    entries: Mutex<Vec<(u64, Weak<T>)>>,
+    mask: AtomicU64,
+}
 
 impl<T> PendingRecordings<T> {
     pub(crate) const fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            entries: Mutex::new(Vec::new()),
+            mask: AtomicU64::new(0),
+        }
     }
 
-    pub(crate) fn record(&mut self, id: u64, recording: &Arc<T>) {
-        self.0.retain(|(old, weak)| *old != id && weak.strong_count() != 0);
-        self.0.push((id, Arc::downgrade(recording)));
+    fn bit(id: u64) -> u64 {
+        1 << (id % 64)
+    }
+
+    /// Ordinary command lists need only this atomic load. Collisions can
+    /// cause an extra lookup, but the full recording ID is always checked
+    /// under the mutex before publishing or removing anything.
+    fn may_contain(&self, id: u64) -> bool {
+        self.mask.load(std::sync::atomic::Ordering::Acquire) & Self::bit(id) != 0
+    }
+
+    // Every update is made under the entries lock, including clears and
+    // removal of colliding IDs. Publish before unlocking. Recording a list
+    // finishes before that recording can be submitted or discarded.
+    fn update_mask(&self, entries: &[(u64, Weak<T>)]) {
+        let mask = entries.iter().fold(0, |mask, (id, _)| mask | Self::bit(*id));
+        self.mask.store(mask, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn record(&self, id: u64, recording: &Arc<T>) {
+        let mut entries = held(&self.entries);
+        entries.retain(|(old, weak)| *old != id && weak.strong_count() != 0);
+        entries.push((id, Arc::downgrade(recording)));
+        self.update_mask(&entries);
     }
 
     pub(crate) fn contains_live(&self, id: u64) -> bool {
-        self.0.iter().any(|(old, weak)| *old == id && weak.strong_count() != 0)
+        self.may_contain(id)
+            && held(&self.entries).iter().any(|(old, weak)| *old == id && weak.strong_count() != 0)
     }
 
-    pub(crate) fn discard(&mut self, id: u64) {
-        self.0.retain(|(old, _)| *old != id);
+    pub(crate) fn discard(&self, id: u64) {
+        if !self.may_contain(id) {
+            return;
+        }
+        let mut entries = held(&self.entries);
+        if let Some(at) = entries.iter().position(|(old, _)| *old == id) {
+            entries.swap_remove(at);
+            self.update_mask(&entries);
+        }
     }
 
-    pub(crate) fn take(&mut self, id: u64) -> Option<Arc<T>> {
-        let at = self.0.iter().position(|(old, _)| *old == id)?;
-        self.0.swap_remove(at).1.upgrade()
+    pub(crate) fn take(&self, id: u64) -> Option<Arc<T>> {
+        if !self.may_contain(id) {
+            return None;
+        }
+        let mut entries = held(&self.entries);
+        let at = entries.iter().position(|(old, _)| *old == id)?;
+        let recording = entries.swap_remove(at).1.upgrade();
+        self.update_mask(&entries);
+        recording
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.0.clear();
+    pub(crate) fn clear(&self) {
+        let mut entries = held(&self.entries);
+        entries.clear();
+        self.update_mask(&entries);
     }
 }
 
-static PENDING: Mutex<PendingRecordings<Recording>> = Mutex::new(PendingRecordings::new());
+static PENDING: PendingRecordings<Recording> = PendingRecordings::new();
 
 pub(crate) struct Frame {
     inputs: Inputs,
@@ -204,18 +247,18 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
     let recording = Arc::new(Recording(Mutex::new(Some(inputs))));
-    held(&PENDING).record(list.id(), &recording);
+    PENDING.record(list.id(), &recording);
     list.hold(Box::new(recording));
 }
 
 // Publication runs only after the actual host recording's queue signal,
 // while the host submission lock still serializes other producers.
 pub(crate) fn discard(list: &HostList) {
-    held(&PENDING).discard(list.id());
+    PENDING.discard(list.id());
 }
 
 pub(crate) fn submitted(list: &HostList, compute_fence: u64) {
-    let recording = held(&PENDING).take(list.id());
+    let recording = PENDING.take(list.id());
     let Some(recording) = recording else { return };
     let Some(mut inputs) = held(&recording.0).take() else { return };
     let mut submitted = held(&SUBMITTED);
@@ -348,7 +391,7 @@ pub(crate) fn clear_streamline_history() {
 
 pub(crate) fn clear_streamline_inputs() {
     clear_streamline_history();
-    held(&PENDING).clear();
+    PENDING.clear();
     let _ = held(&SUBMITTED).take();
 }
 
@@ -621,7 +664,7 @@ mod pool_tests {
 
     #[test]
     fn discarded_replaced_and_dropped_recordings_cannot_publish_old_inputs() {
-        let mut pending = PendingRecordings::new();
+        let pending = PendingRecordings::new();
         let first = Arc::new("first");
         let second = Arc::new("second");
         pending.record(1, &first);
@@ -642,5 +685,35 @@ mod pool_tests {
         pending.record(5, &second);
         pending.clear();
         assert!(pending.take(5).is_none());
+    }
+
+    #[test]
+    fn pending_recording_filter_preserves_colliding_ids_and_skips_unrelated_lists() {
+        let pending = PendingRecordings::new();
+        let first = Arc::new("first");
+        let second = Arc::new("second");
+
+        assert!(!pending.may_contain(1));
+        pending.record(1, &first);
+        pending.record(65, &second);
+        // IDs 1 and 65 share a bit. A different bit is rejected without
+        // touching the entries lock, even while both captures are pending.
+        assert!(!pending.may_contain(2));
+        assert!(pending.take(129).is_none());
+        assert_eq!(*pending.take(1).unwrap(), "first");
+        assert!(pending.may_contain(65));
+        assert!(!pending.contains_live(1));
+        assert_eq!(*pending.take(65).unwrap(), "second");
+        assert!(!pending.may_contain(65));
+
+        pending.record(1, &first);
+        pending.record(65, &second);
+        pending.discard(1);
+        assert!(pending.contains_live(65));
+        pending.clear();
+        assert!(!pending.may_contain(65));
+        pending.record(65, &second);
+        assert_eq!(*pending.take(65).unwrap(), "second");
+        assert_eq!(pending.mask.load(Relaxed), 0);
     }
 }
