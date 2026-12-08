@@ -131,6 +131,10 @@ pub(crate) fn clear() {
     lock(&SUBMITTED).clear();
 }
 
+pub(crate) fn release_cache() {
+    lock(&POOL).clear();
+}
+
 pub(crate) fn sweep_idle(now: u64) {
     if let Ok(mut pool) = POOL.try_lock() {
         pool.retain(|(texture, last)| Arc::strong_count(texture) > 1

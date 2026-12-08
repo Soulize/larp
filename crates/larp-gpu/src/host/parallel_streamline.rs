@@ -27,7 +27,7 @@ struct PresentQueue {
 static PRESENT_QUEUE: OnceLock<PresentQueue> = OnceLock::new();
 
 pub(crate) fn configured() -> bool {
-    PRESENT_QUEUE.get().is_some()
+    PRESENT_QUEUE.get().is_some() && crate::slfg::ready()
 }
 
 /// The SDK's native queue is used only by the swap chain. Failure to
@@ -189,7 +189,7 @@ impl Host {
     pub(super) fn present_parallel(
         &self,
         shown: &crate::resource::HostTexture,
-        over: &[std::sync::Arc<crate::resource::HostTexture>],
+        overlays: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("parallel Streamline: copy and Present");
@@ -211,7 +211,7 @@ impl Host {
         };
         // The planes laid over the first, each with the format it is read
         // in: its own as the window has it.
-        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = over
+        let over: Vec<(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)> = overlays
             .iter()
             .filter_map(|plane| {
                 // SAFETY: a live resource.
@@ -276,9 +276,25 @@ impl Host {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
-                    return None;
+                    None
                 }
             };
+            // The upstream factory falls back to a native swap chain on a
+            // proxy failure and clears FG_READY. Stop using the optional
+            // backend immediately, including for the current present.
+            if !configured() {
+                let made = presenter.is_some();
+                drop(presenter);
+                drop(frame_inputs);
+                drop(captured);
+                parallel::reset_history();
+                parallel::release_caches();
+                tracing::warn!("Parallel Streamline: swap chain proxy unavailable; returning to larp's native presentation");
+                // present_begin deferred the marker while the parallel
+                // queue was active. The ordinary present_end will close it.
+                crate::reflex::parallel_present_begin(crate::reflex::presenting());
+                return if made { self.present(shown, overlays, frame) } else { None };
+            }
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {

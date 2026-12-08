@@ -109,6 +109,15 @@ struct Targets {
 static TARGETS: Mutex<Vec<Arc<Targets>>> = Mutex::new(Vec::new());
 static SNAPSHOTS: Mutex<Vec<(Arc<ID3D12Resource>, u64)>> = Mutex::new(Vec::new());
 
+/// A failed proxy cannot consume these caches again. Any GPU recordings
+/// still in flight keep their own leases.
+pub(crate) fn release_caches() {
+    crate::dlssfg::parallel::release_cache();
+    crate::hudless::parallel::release_cache();
+    TARGETS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 pub(crate) fn sweep_idle(now: u64) {
     if let Ok(mut pool) = TARGETS.try_lock() {
         pool.retain(|t| Arc::strong_count(t) > 1

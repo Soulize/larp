@@ -52,6 +52,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+pub(crate) fn release_cache() {
+    held(&COPIES).clear();
+}
+
 pub(crate) fn sweep_idle(now: u64) {
     if let Ok(mut pool) = COPIES.try_lock() {
         pool.retain(|(copies, used)| Arc::strong_count(copies) > 1
