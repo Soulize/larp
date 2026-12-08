@@ -7,10 +7,24 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use crate::planes::{aspect_viewport, exposure_ev};
 
 // Streamline's two-source compositor writes color, HUDless and UI alpha
-// with identical geometry, exposure and color encoding. The linear-light
-// HDR composition follows Darner's compose.rs at
+// with identical geometry, exposure and color encoding. The default HDR
+// path follows upstream planes.rs. The opt-in linear-light composition
+// follows Darner's compose.rs at
 // 8758f2b32103ee0ffb894b66861fc922b7794788 (GPL-3.0-or-later).
 const CONSTANTS: u32 = 22;
+
+fn linear_hdr_composition() -> bool {
+    static LINEAR: OnceLock<bool> = OnceLock::new();
+    *LINEAR.get_or_init(|| {
+        let linear = std::env::var("LARP_PARALLEL_HDR_COMPOSITION")
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("linear"));
+        tracing::info!(
+            mode = if linear { "linear" } else { "upstream" },
+            "Parallel Streamline: HDR composition"
+        );
+        linear
+    })
+}
 
 const COMPOSITE_SOURCE: &str = r#"
 // PS variants define these to compile out uniform color-space branches.
@@ -20,6 +34,9 @@ const COMPOSITE_SOURCE: &str = r#"
 #define SCENE_SPACE scene_space
 #define OVERLAY_SPACE overlay_space
 #define HAS_OVERLAY has_overlay
+#endif
+#ifndef UPSTREAM_HDR
+#define UPSTREAM_HDR 0
 #endif
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> overlay : register(t1);
@@ -118,6 +135,38 @@ Composite compose(Corner c) {
     float alpha = clean1(o.a);
     Composite result;
     result.ui_alpha = alpha;
+#if UPSTREAM_HDR
+    // Match planes.rs: the HDR10 scene is already PQ / BT.2020.
+    // Decode and encode it only when an exposure adjustment is requested.
+    float3 background_pq = s.rgb;
+    if (SCENE_SPACE == 12u) {
+        if (exposure_mul != 1.0) {
+            background_pq = linear_to_pq(pq_to_linear(background_pq) * exposure_mul);
+        }
+    } else {
+        // A scene-only capture in another encoding still needs conversion
+        // to the HDR10 format of the back buffer.
+        background_pq = encode_color(decode_color(s.rgb, SCENE_SPACE) * exposure_mul);
+    }
+    result.hudless = float4(background_pq, 1);
+    if (HAS_OVERLAY == 0u) {
+        result.color = result.hudless;
+        return result;
+    }
+    // Upstream draws the scene into an R10G10B10A2_UNORM render target
+    // before blending. Match that intermediate RGB quantization in MRT.
+    background_pq = round(saturate(background_pq) * 1023.0) / 1023.0;
+    // Preserve upstream's premultiplied PQ-space blend, including RGB
+    // contributions from pixels with zero alpha. A black UI sample needs
+    // no per-pixel transfer function or gamut conversion.
+    float3 ui_pq = linear_to_pq(float3(0.0, 0.0, 0.0));
+    [branch] if (any(o.rgb != 0.0)) {
+        float3 lin709 = pow(saturate(o.rgb), 2.2);
+        ui_pq = linear_to_pq(mul(BT709_TO_BT2020, lin709) * paper_white_nits);
+    }
+    result.color = float4(saturate(ui_pq + background_pq * (1.0 - alpha)), 1);
+    return result;
+#else
     if (OUTPUT_SPACE == 0u && SCENE_SPACE == 0u && OVERLAY_SPACE == 0u) {
         // Preserve SDR's premultiplied display-space blend and exposure.
         if (exposure_mul != 1.0) {
@@ -140,6 +189,7 @@ Composite compose(Corner c) {
     float3 foreground = decode_color(o.rgb / alpha, OVERLAY_SPACE);
     result.color = float4(encode_color(foreground * alpha + background * (1.0 - alpha)), 1);
     return result;
+#endif
 }
 float4 texel(Corner c) : SV_Target {
     return compose(c).color;
@@ -180,6 +230,17 @@ struct PipelineKey {
     scene_space: u32,
     overlay_space: Option<u32>,
     output_space: u32,
+    upstream_hdr: bool,
+}
+
+impl PipelineKey {
+    fn shader_source(self) -> String {
+        format!(
+            "#define SCENE_SPACE {}u\n#define OVERLAY_SPACE {}u\n#define OUTPUT_SPACE {}u\n#define HAS_OVERLAY {}u\n#define UPSTREAM_HDR {}\n{}",
+            self.scene_space, self.overlay_space.unwrap_or(0), self.output_space,
+            u32::from(self.overlay_space.is_some()), u32::from(self.upstream_hdr), COMPOSITE_SOURCE,
+        )
+    }
 }
 
 struct CompositePass {
@@ -286,12 +347,7 @@ impl CompositePass {
         let format = DXGI_FORMAT(key.format);
         let frame_generation = key.frame_generation;
         let entry = if frame_generation { s!("frame_generation") } else { s!("texel") };
-        let source = format!(
-            "#define SCENE_SPACE {}u\n#define OVERLAY_SPACE {}u\n#define OUTPUT_SPACE {}u\n#define HAS_OVERLAY {}u\n{}",
-            key.scene_space, key.overlay_space.unwrap_or(0), key.output_space,
-            u32::from(key.overlay_space.is_some()), COMPOSITE_SOURCE,
-        );
-        let ps = crate::host::compile(&source, entry, s!("ps_5_1"))?;
+        let ps = crate::host::compile(&key.shader_source(), entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -387,6 +443,7 @@ impl Composer {
             scene_space: base.color_space(output_space),
             overlay_space: overlays.first().map(|plane| plane.color_space(output_space)),
             output_space,
+            upstream_hdr: output_space == 12 && !linear_hdr_composition(),
         };
         let Some(pipeline) = pass.pipeline(&host.device, key) else { return false };
         self.sources.clear();
@@ -504,6 +561,37 @@ impl Composer {
             list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.DrawInstanced(3, 1, 0, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::s;
+
+    #[test]
+    fn hdr_composition_shader_variants_compile() {
+        crate::host::compile(COMPOSITE_SOURCE, s!("corner"), s!("vs_5_1"))
+            .expect("composition vertex shader");
+        for upstream_hdr in [true, false] {
+            for (scene_space, overlay_space, frame_generation) in [
+                (12, Some(0), true),
+                (12, None, false),
+                (1, None, false),
+            ] {
+                let key = PipelineKey {
+                    format: DXGI_FORMAT_R10G10B10A2_UNORM.0,
+                    frame_generation,
+                    scene_space,
+                    overlay_space,
+                    output_space: 12,
+                    upstream_hdr,
+                };
+                let entry = if frame_generation { s!("frame_generation") } else { s!("texel") };
+                crate::host::compile(&key.shader_source(), entry, s!("ps_5_1"))
+                    .unwrap_or_else(|error| panic!("HDR composition: upstream={upstream_hdr}, scene={scene_space}, MRT={frame_generation}: {error}"));
+            }
         }
     }
 }
