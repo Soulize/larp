@@ -14,10 +14,13 @@ const CACHE_IDLE_MS: u64 = 30_000;
 
 static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
+// Each entry names the base texture last observed with a separate UI plane.
+// Prediction only: a submitted omission marker protects mode transitions.
+static SEPARATE_PLANES: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 
 pub(crate) struct Capture {
     target: usize,
-    pub(crate) texture: Arc<ID3D12Resource>,
+    pub(crate) texture: Option<Arc<ID3D12Resource>>,
 }
 
 pub(crate) struct Frame {
@@ -74,6 +77,12 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if lock(&PENDING).contains_live(list.id()) {
         return;
     }
+    if SEPARATE_PLANES.iter().any(|plane| plane.load(Relaxed) == shown) {
+        // The independent scene plane is snapshotted/composited at Present.
+        // Retain the recording's omission, just as for a real copy.
+        record_capture(list, shown, None);
+        return;
+    }
     let Some(host_texture) = crate::resource::host_copy(target) else { return };
     let Some(layout) = list.layout_now(&host_texture) else { return };
     let Some(copy) = reserve(texture) else { return };
@@ -88,7 +97,11 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(copy.as_ref());
     list.hold(Box::new(host_texture));
-    let capture = Arc::new(Capture { target: shown, texture: copy });
+    record_capture(list, shown, Some(copy));
+}
+
+fn record_capture(list: &HostList, target: usize, texture: Option<Arc<ID3D12Resource>>) {
+    let capture = Arc::new(Capture { target, texture });
     lock(&PENDING).record(list.id(), &capture);
     list.hold(Box::new(capture));
 }
@@ -111,7 +124,9 @@ pub(crate) fn submitted(list: &HostList, compute_fence: u64) {
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Frame> {
     let addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Relaxed) == addr) {
-        SHOWN[SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len()].store(addr, Relaxed);
+        let slot = SHOWN_NEXT.fetch_add(1, Relaxed) as usize % SHOWN.len();
+        SEPARATE_PLANES[slot].store(0, Relaxed);
+        SHOWN[slot].store(addr, Relaxed);
     }
     let mut submitted = lock(&SUBMITTED);
     let first = submitted.iter().position(|c| c.capture.target == addr)
@@ -120,9 +135,20 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Frame> {
     first
 }
 
+/// Record the actual, usable overlay layout after the host filters planes.
+pub(crate) fn observe_planes(shown: &ID3D12Resource, separate: bool) {
+    let addr = shown.as_raw() as usize;
+    if let Some(slot) = SHOWN.iter().position(|entry| entry.load(Relaxed) == addr) {
+        SEPARATE_PLANES[slot].store(if separate { addr } else { 0 }, Relaxed);
+    }
+}
+
 pub(crate) fn clear() {
     lock(&PENDING).clear();
     lock(&SUBMITTED).clear();
+    for plane in &SEPARATE_PLANES {
+        plane.store(0, Relaxed);
+    }
 }
 
 pub(crate) fn release_cache() {

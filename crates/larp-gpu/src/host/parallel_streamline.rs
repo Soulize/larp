@@ -9,6 +9,7 @@ struct CopySubmission {
     recording: u64,
     index: u32,
     source_compute_fence: u64,
+    covered_compute_fence: u64,
     graphics_fence: u64,
 }
 
@@ -25,12 +26,20 @@ impl QueueState {
 
     fn begin_copy(&mut self, recording: u64, index: u32, source_compute_fence: u64) {
         debug_assert!(self.copy.is_none());
-        self.copy = Some(CopySubmission { recording, index, source_compute_fence, graphics_fence: 0 });
+        self.copy = Some(CopySubmission {
+            recording, index, source_compute_fence, covered_compute_fence: 0, graphics_fence: 0,
+        });
     }
 
     fn copy_waits(&self, recording: u64) -> Option<(u64, u64)> {
         let copy = self.copy.as_ref().filter(|copy| copy.recording == recording)?;
         Some((self.consumed[copy.index as usize], copy.source_compute_fence))
+    }
+
+    fn cover_compute(&mut self, recording: u64, value: u64) {
+        if let Some(copy) = self.copy.as_mut().filter(|copy| copy.recording == recording) {
+            copy.covered_compute_fence = copy.covered_compute_fence.max(value);
+        }
     }
 
     fn submitted_copy(&mut self, recording: u64, fence: u64) {
@@ -39,8 +48,13 @@ impl QueueState {
         }
     }
 
-    fn finish_copy(&mut self) -> u64 {
-        self.copy.take().expect("parallel present copy").graphics_fence
+    fn finish_copy(&mut self, compute: u64) -> (u64, u64) {
+        let copy = self.copy.take().expect("parallel present copy");
+        // The graphics signal (or a completed synchronous submission) is
+        // already behind these compute inputs. Only an uncovered producer
+        // needs another wait on the presenting queue.
+        let remaining = if compute > copy.covered_compute_fence { compute } else { 0 };
+        (copy.graphics_fence, remaining)
     }
 
     fn complete(&mut self, index: u32, signal: impl FnOnce(u64)) -> u64 {
@@ -81,12 +95,26 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
     if !parallel::selected() {
         return queue;
     }
-    let separate = unsafe {
+    let high = std::env::var("LARP_PARALLEL_GRAPHICS_QUEUE_PRIORITY")
+        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("high"));
+    let mut priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL };
+    let create = |priority: D3D12_COMMAND_QUEUE_PRIORITY| unsafe {
         device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
-        }).and_then(|graphics| device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
-            .map(|fence| (graphics, fence)))
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: priority.0, ..Default::default()
+        })
     };
+    let graphics = match create(priority) {
+        Err(error) if high => {
+            tracing::warn!(%error, "Parallel Streamline: HIGH graphics queue priority unavailable; retrying NORMAL");
+            priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            create(priority)
+        }
+        result => result,
+    };
+    let separate = graphics.and_then(|graphics| unsafe {
+        device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+            .map(|fence| (graphics, fence))
+    });
     match separate {
         Ok((graphics, fence)) => {
             if PRESENT_QUEUE.set(PresentQueue {
@@ -95,7 +123,7 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
             }).is_err() {
                 fail(format_args!("Parallel Streamline: presenting queue was initialized twice"));
             }
-            tracing::info!("Parallel Streamline: dedicated presenting queue");
+            tracing::info!(graphics_priority = priority.0, "Parallel Streamline: dedicated presenting queue");
             graphics
         }
         Err(error) => {
@@ -164,10 +192,17 @@ fn begin_copy(list: &HostList, index: u32, source_compute_fence: u64) {
 // copy goes to the graphics queue, never while calling DXGI Present.
 pub(super) fn before_copy(host: &Host, list: &HostList) {
     let p = present_queue();
-    let state = p.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = p.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some((consumed, capture)) = state.copy_waits(list.id()) else { return };
-    wait_queue(&host.queues[crate::queues::GRAPHICS], &p.fence, consumed, WaitKind::BackBuffer);
-    wait_queue(&host.queues[crate::queues::GRAPHICS], &host.fences[crate::queues::COMPUTE], capture, WaitKind::CaptureCompute);
+    use crate::queues::{COMPUTE, GRAPHICS};
+    wait_queue(&host.queues[GRAPHICS], &p.fence, consumed, WaitKind::BackBuffer);
+    // Host::order records waits on the same graphics queue before this
+    // submission. Read that watermark here, not after its graphics signal.
+    let covered = host.waited.lock().unwrap_or_else(|e| e.into_inner())[GRAPHICS];
+    if capture > covered {
+        wait_queue(&host.queues[GRAPHICS], &host.fences[COMPUTE], capture, WaitKind::CaptureCompute);
+    }
+    state.cover_compute(list.id(), covered.max(capture));
 }
 
 pub(super) fn after_copy(list: &HostList, fence: u64) {
@@ -175,8 +210,8 @@ pub(super) fn after_copy(list: &HostList, fence: u64) {
     state.submitted_copy(list.id(), fence);
 }
 
-fn finish_copy() -> u64 {
-    present_queue().state.lock().unwrap_or_else(|e| e.into_inner()).finish_copy()
+fn finish_copy(compute: u64) -> (u64, u64) {
+    present_queue().state.lock().unwrap_or_else(|e| e.into_inner()).finish_copy(compute)
 }
 
 fn handoff(host: &Host, graphics: u64, compute: u64) {
@@ -280,6 +315,7 @@ impl Host {
                 Some((&**plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
+        crate::hudless::parallel::observe_planes(texture, !over.is_empty());
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
@@ -385,8 +421,13 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let streamline = crate::slfg::live();
         let reflex_frame = crate::reflex::presenting();
+        // A previously separate UI plane can disappear. If this recording
+        // deliberately omitted the pre-UI copy, do not generate from the
+        // composited scene on that transition frame.
+        let missing_capture = over.is_empty() && captured.as_ref()
+            .is_some_and(|frame| frame.capture.texture.is_none());
         let inputs = crate::dlssfg::parallel::for_streamline(
-            parallel::wanted() && reflex_frame != 0, frame_inputs);
+            parallel::wanted() && reflex_frame != 0 && !missing_capture, frame_inputs);
         let want_hudless = inputs.is_some() && (!over.is_empty() || captured.is_some());
         // MRT draws all three outputs in one pass. Only this backend
         // replaces a direct copy with a shader draw for that case.
@@ -493,14 +534,15 @@ impl Host {
             let mut capture_read_fence = 0;
             if want_hudless && hudless.is_none() {
                 if over.is_empty() {
-                    if let Some(captured) = &captured {
-                        let bare = captured.capture.texture.as_ref();
+                    if let Some(captured) = &captured
+                        && let Some(bare) = captured.capture.texture.as_deref()
+                    {
                         let desc = bare.GetDesc();
                         if (desc.Width, desc.Height) == (u64::from(width), height)
                             && desc.Format == format && !crate::planes::exposure_active()
                             && crate::planes::aspect_viewport([width, height]).is_none()
                         {
-                            hudless = Some(parallel::TaggedTexture::capture(captured.capture.clone()));
+                            hudless = parallel::TaggedTexture::capture(captured.capture.clone());
                         } else if let Some(viewed) = swap_format(desc.Format) {
                             let rest = crate::hudless::parallel::REST;
                             list.ResourceBarrier(&[transition(bare, rest, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
@@ -554,12 +596,12 @@ impl Host {
                 }
             };
             if streamline {
-                let graphics = finish_copy();
                 let compute = inputs.as_ref().map_or(0, |input| input.compute_fence);
                 let hud_compute = if hudless.is_some() && over.is_empty() {
                     captured.as_ref().map_or(0, |capture| capture.compute_fence)
                 } else { 0 };
-                handoff(self, graphics, compute.max(hud_compute));
+                let (graphics, compute) = finish_copy(compute.max(hud_compute));
+                handoff(self, graphics, compute);
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -619,7 +661,8 @@ mod tests {
         assert_eq!(state.copy_waits(11), None);
         state.submitted_copy(11, 999);
         state.submitted_copy(10, 8);
-        assert_eq!(state.finish_copy(), 8);
+        state.cover_compute(10, 7);
+        assert_eq!(state.finish_copy(7), (8, 0));
 
         assert_eq!(state.complete(2, |value| assert_eq!(value, 1)), 1);
         assert_eq!(state.complete(0, |value| assert_eq!(value, 2)), 2);
@@ -627,13 +670,14 @@ mod tests {
         assert_eq!(state.copy_waits(12), Some((1, 9)));
         state.submitted_copy(10, 999);
         // The synchronous submission has already waited on graphics.
-        assert_eq!(state.finish_copy(), 0);
+        state.cover_compute(12, 9);
+        assert_eq!(state.finish_copy(10), (0, 10));
         state.begin_copy(13, 0, 0);
         assert_eq!(state.copy_waits(13), Some((2, 0)));
-        state.finish_copy();
+        state.finish_copy(0);
         state.begin_copy(14, 1, 0);
         assert_eq!(state.copy_waits(14), Some((0, 0)));
-        state.finish_copy();
+        state.finish_copy(0);
     }
 
     #[test]
@@ -646,7 +690,7 @@ mod tests {
         assert_eq!(state.copy_waits(10), None);
         state.begin_copy(11, 0, 0);
         assert_eq!(state.copy_waits(11), Some((0, 0)));
-        state.finish_copy();
+        state.finish_copy(0);
         // Recreating or resizing a swap chain must not rewind the fence.
         assert_eq!(state.complete(0, |value| assert_eq!(value, 3)), 3);
     }
@@ -690,9 +734,12 @@ mod tests {
             wait_queue(&graphics, &consumed, back, WaitKind::BackBuffer);
             wait_queue(&graphics, &computed, source, WaitKind::CaptureCompute);
             graphics.Signal(&rendered, 1).expect("graphics completion");
+            state.cover_compute(1, source);
             state.submitted_copy(1, 1);
-            wait_queue(&present, &rendered, state.finish_copy(), WaitKind::PresentGraphics);
-            wait_queue(&present, &computed, 1, WaitKind::PresentCompute);
+            let (graphics, compute) = state.finish_copy(1);
+            assert_eq!(compute, 0);
+            wait_queue(&present, &rendered, graphics, WaitKind::PresentGraphics);
+            wait_queue(&present, &computed, compute, WaitKind::PresentCompute);
             state.complete(0, |value| present.Signal(&consumed, value).expect("present completion"));
 
             // Reuse the same buffer. Its new graphics submission must wait
@@ -703,7 +750,7 @@ mod tests {
             wait_queue(&graphics, &consumed, back, WaitKind::BackBuffer);
             graphics.Signal(&rendered, 2).expect("second graphics completion");
             state.submitted_copy(2, 2);
-            assert_eq!(state.finish_copy(), 2);
+            assert_eq!(state.finish_copy(0), (2, 0));
             rendered.SetEventOnCompletion(2, event).expect("completion event");
             let blocked = WaitForSingleObject(event, 50);
             gate.Signal(1).expect("release the compute producer");

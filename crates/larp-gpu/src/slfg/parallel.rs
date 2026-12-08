@@ -151,8 +151,9 @@ impl TaggedTexture {
         Self { texture, state: INPUT_STATE, _lease: Box::new(lease) }
     }
 
-    pub(crate) fn capture(capture: Arc<crate::hudless::parallel::Capture>) -> Self {
-        Self::leased(capture.texture.as_ref().clone(), capture)
+    pub(crate) fn capture(capture: Arc<crate::hudless::parallel::Capture>) -> Option<Self> {
+        let texture = capture.texture.as_deref()?.clone();
+        Some(Self::leased(texture, capture))
     }
 }
 

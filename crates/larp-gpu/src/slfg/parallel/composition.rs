@@ -13,6 +13,14 @@ use crate::planes::{aspect_viewport, exposure_ev};
 const CONSTANTS: u32 = 22;
 
 const COMPOSITE_SOURCE: &str = r#"
+// PS variants define these to compile out uniform color-space branches.
+// The vertex shader is built from the same source without specialization.
+#ifndef OUTPUT_SPACE
+#define OUTPUT_SPACE output_space
+#define SCENE_SPACE scene_space
+#define OVERLAY_SPACE overlay_space
+#define HAS_OVERLAY has_overlay
+#endif
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> overlay : register(t1);
 SamplerState stretch : register(s0);
@@ -94,8 +102,8 @@ float3 decode_color(float3 value, uint space) {
     return pow(clean(value), 2.2) * (paper_white_nits / 80.0);
 }
 float3 encode_color(float3 value) {
-    if (output_space == 12u) return linear_to_pq(mul(BT709_TO_BT2020, value) * 80.0);
-    if (output_space == 1u) return finite_color(value);
+    if (OUTPUT_SPACE == 12u) return linear_to_pq(mul(BT709_TO_BT2020, value) * 80.0);
+    if (OUTPUT_SPACE == 1u) return finite_color(value);
     return pow(saturate(value * (80.0 / paper_white_nits)), 1.0 / 2.2);
 }
 struct Composite {
@@ -105,12 +113,12 @@ struct Composite {
 };
 Composite compose(Corner c) {
     float4 s = sample_plane(scene, scene_source, scene_place, c.uv);
-    float4 o = has_overlay != 0u
+    float4 o = HAS_OVERLAY != 0u
         ? sample_plane(overlay, overlay_source, overlay_place, c.uv) : 0;
     float alpha = clean1(o.a);
     Composite result;
     result.ui_alpha = alpha;
-    if (output_space == 0u && scene_space == 0u && overlay_space == 0u) {
+    if (OUTPUT_SPACE == 0u && SCENE_SPACE == 0u && OVERLAY_SPACE == 0u) {
         // Preserve SDR's premultiplied display-space blend and exposure.
         if (exposure_mul != 1.0) {
             float3 scene_linear = pow(max(s.rgb, 0.0), 2.2) * exposure_mul;
@@ -120,10 +128,16 @@ Composite compose(Corner c) {
         result.color = float4(clean(o.rgb + s.rgb * (1.0 - alpha)), 1);
         return result;
     }
-    float3 background = decode_color(s.rgb, scene_space) * exposure_mul;
-    // Decode straight colour, then apply coverage in linear light.
-    float3 foreground = alpha > 0.0 ? decode_color(o.rgb / alpha, overlay_space) : 0;
+    float3 background = decode_color(s.rgb, SCENE_SPACE) * exposure_mul;
     result.hudless = float4(encode_color(background), 1);
+    // Most scene pixels have no UI coverage. Reuse the already encoded
+    // HUDless value and avoid both the foreground decode and second encode.
+    [branch] if (alpha == 0.0) {
+        result.color = result.hudless;
+        return result;
+    }
+    // Decode straight colour, then apply coverage in linear light.
+    float3 foreground = decode_color(o.rgb / alpha, OVERLAY_SPACE);
     result.color = float4(encode_color(foreground * alpha + background * (1.0 - alpha)), 1);
     return result;
 }
@@ -159,9 +173,19 @@ fn source_color_space(format: DXGI_FORMAT, color_space: Option<u32>, output_spac
 }
 
 /// Device-wide pipelines contain no per-frame descriptors or resources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PipelineKey {
+    format: i32,
+    frame_generation: bool,
+    scene_space: u32,
+    overlay_space: Option<u32>,
+    output_space: u32,
+}
+
 struct CompositePass {
     root: ID3D12RootSignature,
-    made: Mutex<Vec<((i32, bool), Option<ID3D12PipelineState>)>>,
+    vertex: Vec<u8>,
+    made: Mutex<Vec<(PipelineKey, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -182,6 +206,7 @@ fn composite_pass(device: &ID3D12Device) -> Option<&'static CompositePass> {
 
 impl CompositePass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let vertex = crate::host::compile(COMPOSITE_SOURCE, windows::core::s!("corner"), windows::core::s!("vs_5_1"))?;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 2,
@@ -236,20 +261,19 @@ impl CompositePass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root = device.CreateRootSignature(0, bytes)?;
-            Ok(Self { root, made: Mutex::default() })
+            Ok(Self { root, vertex, made: Mutex::default() })
         }
     }
 
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, frame_generation: bool) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, key: PipelineKey) -> Option<ID3D12PipelineState> {
         let mut made = self.made.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (format.0, frame_generation);
         if let Some((_, pipeline)) = made.iter().find(|entry| entry.0 == key) {
             return pipeline.clone();
         }
-        let pipeline = match self.make(device, format, frame_generation) {
+        let pipeline = match self.make(device, key) {
             Ok(pipeline) => Some(pipeline),
             Err(error) => {
-                tracing::warn!(%error, format = format.0, "present planes: could not create the composite pipeline");
+                tracing::warn!(%error, format = key.format, "present planes: could not create the composite pipeline");
                 None
             }
         };
@@ -257,11 +281,17 @@ impl CompositePass {
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, frame_generation: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, key: PipelineKey) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(COMPOSITE_SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let format = DXGI_FORMAT(key.format);
+        let frame_generation = key.frame_generation;
         let entry = if frame_generation { s!("frame_generation") } else { s!("texel") };
-        let ps = crate::host::compile(COMPOSITE_SOURCE, entry, s!("ps_5_1"))?;
+        let source = format!(
+            "#define SCENE_SPACE {}u\n#define OVERLAY_SPACE {}u\n#define OUTPUT_SPACE {}u\n#define HAS_OVERLAY {}u\n{}",
+            key.scene_space, key.overlay_space.unwrap_or(0), key.output_space,
+            u32::from(key.overlay_space.is_some()), COMPOSITE_SOURCE,
+        );
+        let ps = crate::host::compile(&source, entry, s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -275,7 +305,7 @@ impl CompositePass {
         unsafe {
             device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&self.root),
-                VS: code(&vs),
+                VS: code(&self.vertex),
                 PS: code(&ps),
                 BlendState: blending,
                 SampleMask: u32::MAX,
@@ -350,7 +380,15 @@ impl Composer {
             return false;
         }
         let Some(pass) = composite_pass(&host.device) else { return false };
-        let Some(pipeline) = pass.pipeline(&host.device, format, frame_generation.is_some()) else { return false };
+        let output_space = output_color_space.0 as u32;
+        let key = PipelineKey {
+            format: format.0,
+            frame_generation: frame_generation.is_some(),
+            scene_space: base.color_space(output_space),
+            overlay_space: overlays.first().map(|plane| plane.color_space(output_space)),
+            output_space,
+        };
+        let Some(pipeline) = pass.pipeline(&host.device, key) else { return false };
         self.sources.clear();
         self.sources.push(base.texture.clone());
         self.sources.extend(overlays.iter().map(|plane| plane.texture.clone()));
