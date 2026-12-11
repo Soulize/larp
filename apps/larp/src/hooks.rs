@@ -473,15 +473,43 @@ mod ui_pool_tests {
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
     }
+
+    #[test]
+    fn ui_pool_for_3840x1200_keeps_the_authored_and_virtual_hud_layouts() {
+        assert_eq!(ui_pool_bytes_for(3840, 1200), 102 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((6912, 2160), (3840, 1200)), 154 << 20);
+    }
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
 }
 
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1327,12 +1355,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
+/// In a build that is a profiler's client or when `LARP_CARD_TIMES=1` sums
+/// GPU time by render phase: detours the title's call of a render phase in
+/// the image at `base`, if it is a build we have it for, so the zones of
+/// the card's time are grouped by the phase whose work they are. Call
+/// before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    if !larp_hle::cardzones::on() {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
@@ -2315,8 +2344,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
-/// rule), less the levels the texture detail asks for
-/// (`larp_hle::cardmem::texture_drop`), at least 0.
+/// rule), less the levels the texture detail or the streaming pressure asks
+/// for (`larp_hle::cardmem::band_drop`), at least 0.
 ///
 /// The title asks for a texture's levels by band, one mip level a band, 3
 /// the finest, from its distance against thresholds four times apart (two
@@ -2341,7 +2370,9 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
     };
     let band = 3u32.saturating_sub(i as u32);
-    band.saturating_sub(larp_hle::cardmem::texture_drop())
+    // The player's texture detail, or the streaming pressure's thinning by
+    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+    band.saturating_sub(larp_hle::cardmem::band_drop(band))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at

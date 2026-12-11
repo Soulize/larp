@@ -195,13 +195,15 @@ pub(super) fn before_copy(host: &Host, list: &HostList) {
     let mut state = p.state.lock().unwrap_or_else(|e| e.into_inner());
     let Some((consumed, capture)) = state.copy_waits(list.id()) else { return };
     use crate::queues::{COMPUTE, GRAPHICS};
-    wait_queue(&host.queues[GRAPHICS], &p.fence, consumed, WaitKind::BackBuffer);
     // Host::order records waits on the same graphics queue before this
     // submission. Read that watermark here, not after its graphics signal.
     let covered = host.waited.lock().unwrap_or_else(|e| e.into_inner())[GRAPHICS];
-    if capture > covered {
-        wait_queue(&host.queues[GRAPHICS], &host.fences[COMPUTE], capture, WaitKind::CaptureCompute);
-    }
+    host.with_queue(GRAPHICS, |queue| {
+        wait_queue(queue, &p.fence, consumed, WaitKind::BackBuffer);
+        if capture > covered {
+            wait_queue(queue, &host.fences[COMPUTE], capture, WaitKind::CaptureCompute);
+        }
+    });
     state.cover_compute(list.id(), covered.max(capture));
 }
 
@@ -345,7 +347,8 @@ impl Host {
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
         if let Some(p) = presenter.as_ref()
-            && !window_alive(p.hwnd)
+            // IsWindow alone can succeed for a recycled handle.
+            && (SHOWN_IN.load(Ordering::Acquire) != p.hwnd.0 as usize || !window_alive(p.hwnd))
         {
             tracing::warn!(
                 hwnd = format_args!("{:p}", p.hwnd.0),
@@ -356,9 +359,8 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             drain(self);
-            // Not the window shown in any more: until a swap chain is made
-            // for another, the helpers that read it find none.
-            SHOWN_IN.store(0, Ordering::Release);
+            // Also retire windows whose destruction we did not observe.
+            window_destroyed(p.hwnd.0);
             *presenter = None;
         }
         if presenter.is_none() {
