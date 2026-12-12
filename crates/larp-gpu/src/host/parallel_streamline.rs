@@ -95,21 +95,12 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
     if !parallel::selected() {
         return queue;
     }
-    let high = std::env::var("LARP_PARALLEL_GRAPHICS_QUEUE_PRIORITY")
-        .is_ok_and(|value| value.trim().eq_ignore_ascii_case("high"));
-    let mut priority = if high { D3D12_COMMAND_QUEUE_PRIORITY_HIGH } else { D3D12_COMMAND_QUEUE_PRIORITY_NORMAL };
-    let create = |priority: D3D12_COMMAND_QUEUE_PRIORITY| unsafe {
+    let graphics = unsafe {
         device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, Priority: priority.0, ..Default::default()
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            Priority: D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0,
+            ..Default::default()
         })
-    };
-    let graphics = match create(priority) {
-        Err(error) if high => {
-            tracing::warn!(%error, "Parallel Streamline: HIGH graphics queue priority unavailable; retrying NORMAL");
-            priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-            create(priority)
-        }
-        result => result,
     };
     let separate = graphics.and_then(|graphics| unsafe {
         device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
@@ -123,7 +114,7 @@ pub(super) fn render_queue(device: &ID3D12Device, queue: ID3D12CommandQueue) -> 
             }).is_err() {
                 fail(format_args!("Parallel Streamline: presenting queue was initialized twice"));
             }
-            tracing::info!(graphics_priority = priority.0, "Parallel Streamline: dedicated presenting queue");
+            tracing::info!(graphics_priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL.0, "Parallel Streamline: dedicated presenting queue");
             graphics
         }
         Err(error) => {
