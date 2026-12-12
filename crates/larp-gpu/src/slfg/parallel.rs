@@ -311,10 +311,6 @@ pub(crate) fn snapshot(copy: &HostList, source: &crate::resource::HostTexture) -
     Some(TaggedTexture::leased(texture.as_ref().clone(), texture))
 }
 
-fn apply_after_present_state(fg_per: &AtomicU32, presented: Option<u32>) {
-    fg_per.store(presented.map_or(1, |n| n.max(1)), Relaxed);
-}
-
 fn reflex_get_state() -> Option<abi::SlReflexGetState> {
     static GET: OnceLock<Option<abi::SlReflexGetState>> = OnceLock::new();
     *GET.get_or_init(|| {
@@ -535,11 +531,12 @@ pub(crate) fn after_present(
     if !present_ok || code != 0 || state.status != 0 {
         crate::dlssfg::parallel::clear_streamline_history();
     }
-    if code != 0 {
+    if !present_ok || code != 0 {
         apply_after_present_state(&FG_PER, None);
         return;
     }
-    apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+    let extra = apply_after_present_state(&FG_PER, Some(state.num_frames_actually_presented));
+    crate::overlay::perf::presented_more(u64::from(extra));
     if report {
         SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
     }

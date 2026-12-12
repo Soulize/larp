@@ -386,9 +386,10 @@ impl Host {
             crate::dlssfg::before_resize();
             drain(self);
             // SAFETY: no back buffer is held; every submission was waited for.
+            let count = buffers();
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(count, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -398,6 +399,7 @@ impl Host {
                         width,
                         height,
                         format = format.0,
+                        buffers = count,
                         frame,
                         "swap chain: buffers made again for another size or format"
                     );
@@ -615,11 +617,11 @@ impl Host {
                 let result = p.swap_chain.Present(0, present_flags());
                 let elapsed = called.elapsed();
                 crate::reflex::parallel_present_end(reflex_frame);
-                presented(result);
+                let took = presented(result);
                 if streamline {
-                    parallel::after_present(result.is_ok(), complete(index), elapsed);
+                    parallel::after_present(took, complete(index), elapsed);
                 }
-                attempt.0 = result.is_ok() && streamline;
+                attempt.0 = took && streamline;
                 if flown != 0 {
                     present_ahead(flown, air, elapsed);
                 }
